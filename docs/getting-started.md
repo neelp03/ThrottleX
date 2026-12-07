@@ -111,7 +111,7 @@ Requests 1 to 10 show `true`. Requests 11 and 12 show `false`.
 
 You can also give a `*redis.ClusterClient` or a failover client for Redis Sentinel to `store.NewRedisStore`.
 
-> **NOTE:** The limiters get the time from the clock of the local computer. If many computers use the same Redis server, keep their clocks synchronized. For example, use NTP.
+The Redis store uses the clock of the Redis server. Thus, the clocks of your computers do not have to be synchronized. The fixed window is an exception: it uses the local clock to select the window. Read [Time](operations.md#time).
 
 ## Read the Result
 
@@ -213,7 +213,7 @@ limiter, err := ratelimiter.New(redisStore, ratelimiter.Config{
 | `Allow` returns `ErrInvalidKey`. | The key is empty, too long, or contains control characters. | Use a different key. |
 | `Allow` returns `ErrInvalidN`. | `n` is less than 1 or more than the limit. | Use a value of `n` between 1 and the limit. |
 | The limit is too high when many processes run. | The processes use memory stores. | Use one Redis store for all processes. |
-| The limit is not correct across many computers. | The clocks of the computers are not synchronized. | Synchronize the clocks, for example with NTP. |
+| A fixed window resets at different times on different computers. | The fixed window uses the local clock to select the window, and the clocks are not synchronized. | Synchronize the clocks, for example with NTP, or use a sliding window. |
 
 ## Next Steps
 

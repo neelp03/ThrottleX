@@ -64,7 +64,7 @@ redisStore := store.NewRedisStore(redis.NewClient(&redis.Options{Addr: "localhos
 limiter, err := ratelimiter.NewSlidingWindow(redisStore, 100, time.Minute)
 ```
 
-> **NOTE:** If many computers use the same Redis server, keep their clocks synchronized. For example, use NTP.
+The Redis store uses the clock of the Redis server. Thus, the clocks of your computers do not have to be synchronized.
 
 ### Use a Limiter Directly
 

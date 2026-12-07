@@ -3,6 +3,8 @@
 All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
+### Changed
+- **Redis time**: The Redis store now uses the clock of the Redis server. The clocks of the computers that use the same Redis server do not have to be synchronized. To use the time of the limiter, for example in tests with a fake clock, use `store.WithLocalTime`. The fixed window still uses the local clock to select its window.
 
 ## [v2.0.0] - 2026-12-07
 This is a major version. The module path is now `github.com/neelp03/throttlex/v2`. To change your code, read [Migrate to v2](docs/migrating-to-v2.md).

@@ -131,3 +131,72 @@ func TestRedisStore_ClusterClient(t *testing.T) {
 		t.Errorf("TokenBucket = %+v, want Allowed with 1 remaining", r)
 	}
 }
+
+func TestRedisStore_ServerTimeIgnoresCallerTime(t *testing.T) {
+	// By default, the store uses the clock of the Redis server. A caller with
+	// a clock that is very wrong cannot refill a bucket.
+	s := NewRedisStore(newTestRedisClient(t))
+	ctx := context.Background()
+	key := uniqueKey(t)
+	past := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+	future := time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	ops := map[string]func(now time.Time) (Result, error){
+		"TokenBucket": func(now time.Time) (Result, error) {
+			return s.TokenBucket(ctx, key+":tb", now, 1, 2, 0.001)
+		},
+		"LeakyBucket": func(now time.Time) (Result, error) {
+			return s.LeakyBucket(ctx, key+":lb", now, 1, 2, 0.001)
+		},
+		"GCRA": func(now time.Time) (Result, error) {
+			return s.GCRA(ctx, key+":gcra", now, 1, 1000*time.Second, 2)
+		},
+		"SlidingWindow": func(now time.Time) (Result, error) {
+			return s.SlidingWindow(ctx, key+":sw", now, time.Hour, 1, 2)
+		},
+	}
+	for name, op := range ops {
+		for i, now := range []time.Time{past, future, past} {
+			r, err := op(now)
+			if err != nil {
+				t.Fatalf("%s failed: %v", name, err)
+			}
+			if want := i < 2; r.Allowed != want {
+				t.Errorf("%s request %d: Allowed = %v, want %v", name, i+1, r.Allowed, want)
+			}
+			// The result uses the server time, so RetryAfter is not 100 years
+			if r.RetryAfter > time.Hour+time.Second || r.ResetAfter > time.Hour+time.Second {
+				t.Errorf("%s request %d: %+v uses the caller time", name, i+1, r)
+			}
+		}
+	}
+}
+
+func TestRedisStore_ServerTimeRefills(t *testing.T) {
+	if os.Getenv("REDIS_ADDR") != "" {
+		t.Skip("only miniredis can change the server time")
+	}
+	mr := sharedMiniredis(t)
+	start := time.Unix(1_700_000_000, 0)
+	mr.SetTime(start)
+	s := NewRedisStore(newTestRedisClient(t))
+	ctx := context.Background()
+	key := uniqueKey(t)
+
+	expect := func(want Result) {
+		t.Helper()
+		// The caller time is wrong on purpose. Only the server time counts.
+		got, err := s.GCRA(ctx, key, time.Unix(0, 0), 1, time.Second, 1)
+		if err != nil {
+			t.Fatalf("GCRA failed: %v", err)
+		}
+		expectResult(t, "GCRA", got, want)
+	}
+
+	expect(Result{Allowed: true, Remaining: 0, ResetAfter: time.Second})
+	expect(Result{Remaining: 0, RetryAfter: time.Second, ResetAfter: time.Second})
+	mr.SetTime(start.Add(400 * time.Millisecond))
+	expect(Result{Remaining: 0, RetryAfter: 600 * time.Millisecond, ResetAfter: 600 * time.Millisecond})
+	mr.SetTime(start.Add(time.Second))
+	expect(Result{Allowed: true, Remaining: 0, ResetAfter: time.Second})
+}

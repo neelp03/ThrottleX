@@ -16,6 +16,10 @@ import (
 // A client can make up to two times the limit in a short period: at the end
 // of one window and at the start of the next window. If this is a problem,
 // use a SlidingWindow.
+//
+// The limiter selects the window with the local clock, also with a
+// store.RedisStore. If the clocks of your computers are not synchronized,
+// the windows start at different times on each computer.
 type FixedWindow struct {
 	base
 	limit  int64

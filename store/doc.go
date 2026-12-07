@@ -6,6 +6,7 @@
 //
 //   - [MemoryStore] keeps the data in the memory of one process.
 //   - [RedisStore] keeps the data in Redis. Many processes can share it.
+//     It uses the clock of the Redis server.
 //
 // [DenyCache] can go in front of a store. It keeps rejections in local memory
 // to decrease the load on the other store.

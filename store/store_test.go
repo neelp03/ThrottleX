@@ -19,11 +19,12 @@ func testStores(t *testing.T, fn func(t *testing.T, newStore storeFactory)) {
 		fn(t, func() Store { return s })
 	})
 	t.Run("Redis", func(t *testing.T) {
-		fn(t, func() Store { return NewRedisStore(newTestRedisClient(t)) })
+		// The tests give explicit times, so the store must use them
+		fn(t, func() Store { return NewRedisStore(newTestRedisClient(t), WithLocalTime()) })
 	})
 	t.Run("DenyCache", func(t *testing.T) {
 		// Each handle has its own cache, like each process has its own memory
-		fn(t, func() Store { return NewDenyCache(NewRedisStore(newTestRedisClient(t))) })
+		fn(t, func() Store { return NewDenyCache(NewRedisStore(newTestRedisClient(t), WithLocalTime())) })
 	})
 }
 

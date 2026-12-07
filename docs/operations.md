@@ -6,7 +6,7 @@ This page tells how to run ThrottleX in production.
 - [Decrease the Load on Redis](#decrease-the-load-on-redis)
 - [Monitor the Limiters](#monitor-the-limiters)
 - [Metrics with OpenTelemetry](#metrics-with-opentelemetry)
-- [Synchronize the Clocks](#synchronize-the-clocks)
+- [Time](#time)
 
 ---
 
@@ -168,8 +168,18 @@ func main() {
 
 ---
 
-## Synchronize the Clocks
+## Time
 
-The limiters get the time from the clock of the local computer, not from Redis. If many computers use the same Redis server, keep their clocks synchronized. For example, use NTP.
+The Redis store uses the clock of the Redis server. All computers that use the same Redis server then use the same time, also if their clocks are not synchronized.
 
-If the clock of one computer is behind, the stores do not move the time of a key back. That computer cannot add units to a key.
+The fixed window is an exception. The limiter uses the local clock to select the window, because the window is part of the key in Redis. If the clocks are not synchronized, the window starts at a different time on each computer. The counts stay correct. To prevent this effect, synchronize the clocks, for example with NTP, or use a sliding window.
+
+The memory store uses the local clock.
+
+To use the local clock with the Redis store, for example in tests with a fake clock, use the option `store.WithLocalTime`:
+
+```go
+redisStore := store.NewRedisStore(redisClient, store.WithLocalTime())
+```
+
+With `WithLocalTime`, keep the clocks of all computers synchronized. If the clock of one computer is behind, the store does not move the time of a key back. That computer cannot add units to a key.

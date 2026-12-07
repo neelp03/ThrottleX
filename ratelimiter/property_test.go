@@ -181,8 +181,8 @@ func TestLimiterProperties(t *testing.T) {
 
 	stores := map[string]store.Store{
 		"Memory":    store.NewMemoryStore(),
-		"Redis":     store.NewRedisStore(client),
-		"DenyCache": store.NewDenyCache(store.NewRedisStore(client)),
+		"Redis":     store.NewRedisStore(client, store.WithLocalTime()),
+		"DenyCache": store.NewDenyCache(store.NewRedisStore(client, store.WithLocalTime())),
 	}
 	for name, s := range stores {
 		t.Run(name, func(t *testing.T) {

@@ -127,11 +127,13 @@ sequenceDiagram
 
 ## Time
 
-The limiter gets the time and gives it to the store. The Redis store does not use the clock of the Redis server.
+The limiter gets the time and gives it to the store. The memory store uses this time.
 
-If the clock of one computer is behind the other clocks, the stores do not move the time of a bucket back. That computer cannot add tokens to a bucket.
+The Redis store uses the clock of the Redis server by default. Each script calls `TIME` and ignores the time of the limiter. Each script returns the time that it used, and the store calculates `RetryAfter` and `ResetAfter` with this time. Thus, all processes use the same clock. Redis 5 and later replicate the effects of a script, so a script can call `TIME` and then write.
 
-> **NOTE:** Keep the clocks of all computers that use the same Redis synchronized. For example, use NTP.
+With the option `store.WithLocalTime`, the Redis store uses the time of the limiter. If the clock of one computer is behind the other clocks, the store does not move the time of a bucket back. That computer cannot add tokens to a bucket.
+
+The fixed window selects its window with the time of the limiter, because the window number is part of the key. Read [Time](operations.md#time).
 
 ## Write a New Store
 
