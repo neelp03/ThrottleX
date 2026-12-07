@@ -170,10 +170,10 @@ func TestWithCost(t *testing.T) {
 
 type failingLimiter struct{ err error }
 
-func (l failingLimiter) Allow(ctx context.Context, key string) (ratelimiter.Result, error) {
+func (l failingLimiter) Allow(context.Context, string) (ratelimiter.Result, error) {
 	return ratelimiter.Result{}, l.err
 }
-func (l failingLimiter) AllowN(ctx context.Context, key string, n int) (ratelimiter.Result, error) {
+func (l failingLimiter) AllowN(context.Context, string, int) (ratelimiter.Result, error) {
 	return ratelimiter.Result{}, l.err
 }
 

@@ -114,7 +114,7 @@ func TestMiddleware_Concurrency(t *testing.T) {
 	limiter, _ := ratelimiter.NewConcurrency(store.NewMemoryStore(), 2)
 	release := make(chan struct{})
 	var inHandler sync.WaitGroup
-	slow := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	slow := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		inHandler.Done()
 		<-release
 	})
@@ -147,10 +147,10 @@ func TestMiddleware_Concurrency(t *testing.T) {
 
 type failingLimiter struct{}
 
-func (failingLimiter) Allow(ctx context.Context, key string) (ratelimiter.Result, error) {
+func (failingLimiter) Allow(context.Context, string) (ratelimiter.Result, error) {
 	return ratelimiter.Result{}, errors.New("store is down")
 }
-func (failingLimiter) AllowN(ctx context.Context, key string, n int) (ratelimiter.Result, error) {
+func (failingLimiter) AllowN(context.Context, string, int) (ratelimiter.Result, error) {
 	return ratelimiter.Result{}, errors.New("store is down")
 }
 
