@@ -21,7 +21,7 @@ Do not report a security problem in a public issue.
    - The steps that cause the problem.
    - The effect of the problem, for example a client can go above its limit.
 
-We reply in 7 days. When we have a fix, we make a release and publish a security advisory. We give you credit in the advisory, if you agree.
+We reply in 2 to 3 weeks. When we have a fix, we make a release and publish a security advisory. We give you credit in the advisory, if you agree.
 
 ## Scope
 

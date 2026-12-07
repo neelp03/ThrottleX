@@ -2,7 +2,9 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased] - v2.0.0
+## [Unreleased]
+
+## [v2.0.0] - 2026-12-07
 This is a major version. The module path is now `github.com/neelp03/throttlex/v2`. To change your code, read [Migrate to v2](docs/migrating-to-v2.md).
 
 ### Added
