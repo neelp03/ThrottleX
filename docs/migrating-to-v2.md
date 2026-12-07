@@ -42,6 +42,7 @@ This guide tells how to change your code from ThrottleX v1 to ThrottleX v2.
 
    v1:
 
+   <!-- checkdocs:skip -->
    ```go
    allowed, err := limiter.Allow("user1")
    if allowed {
