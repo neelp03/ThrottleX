@@ -20,7 +20,7 @@ Thank you for your help with ThrottleX. This guide tells how to set up the proje
 
 ### Prerequisites
 
-- Go 1.24 or later. Get it from [go.dev](https://go.dev/dl/).
+- Go 1.26 or later. Get it from [go.dev](https://go.dev/dl/).
 - Git.
 - [golangci-lint](https://golangci-lint.run/) version 2.
 - Redis. This is optional. The tests use an in-process Redis server if you do not have Redis.

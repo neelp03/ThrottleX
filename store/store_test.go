@@ -288,9 +288,7 @@ func TestStore_Atomicity(t *testing.T) {
 				for range instances {
 					s := newStore()
 					for range requests {
-						wg.Add(1)
-						go func() {
-							defer wg.Done()
+						wg.Go(func() {
 							ok, err := op(s, key, now)
 							if err != nil {
 								t.Errorf("%s failed: %v", name, err)
@@ -298,7 +296,7 @@ func TestStore_Atomicity(t *testing.T) {
 							if ok {
 								allowed.Add(1)
 							}
-						}()
+						})
 					}
 				}
 				wg.Wait()

@@ -43,7 +43,7 @@ Run this command in your Go module:
 go get github.com/neelp03/throttlex/v2
 ```
 
-ThrottleX needs Go 1.24 or later.
+ThrottleX needs Go 1.26 or later.
 
 > **NOTE:** If you use ThrottleX v1, read [Migrate to v2](docs/migrating-to-v2.md).
 

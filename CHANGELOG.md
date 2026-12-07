@@ -16,6 +16,7 @@ This is a major version. The module path is now `github.com/neelp03/throttlex/v2
 - **Documentation**: The `docs` directory contains a getting started guide, the algorithms, examples, the architecture and a migration guide. All documentation uses ASD-STE100 Simplified Technical English.
 
 ### Changed
+- **Go version**: ThrottleX now needs Go 1.26 or later.
 - **Redis client**: ThrottleX now uses `github.com/redis/go-redis/v9`.
 - **Names**: The limiter types are now `FixedWindow`, `SlidingWindow`, `TokenBucket`, `LeakyBucket` and `Concurrency`. The interface is now `Limiter`. The factory is now `New`.
 - **Rejected requests**: A rejected request does not use units of a fixed window.

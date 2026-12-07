@@ -85,9 +85,7 @@ func TestConcurrency_MaxInProgress(t *testing.T) {
 	var active, maxActive atomic.Int64
 	var wg sync.WaitGroup
 	for range 50 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			r, err := limiter.Allow(ctx, "user1")
 			if err != nil {
 				t.Errorf("Allow failed: %v", err)
@@ -108,7 +106,7 @@ func TestConcurrency_MaxInProgress(t *testing.T) {
 			if err := limiter.Release(ctx, "user1"); err != nil {
 				t.Errorf("Release failed: %v", err)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 

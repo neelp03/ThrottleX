@@ -7,6 +7,7 @@ This guide tells how to change your code from ThrottleX v1 to ThrottleX v2.
 | Area | v1 | v2 |
 |---|---|---|
 | Module path | `github.com/neelp03/throttlex` | `github.com/neelp03/throttlex/v2` |
+| Go version | 1.21 or later | 1.26 or later |
 | Redis client | `github.com/go-redis/redis/v8` | `github.com/redis/go-redis/v9` |
 | Check a request | `Allow(key) (bool, error)` | `Allow(ctx, key) (Result, error)` |
 | Fixed window | `NewFixedWindowLimiter` | `NewFixedWindow` |

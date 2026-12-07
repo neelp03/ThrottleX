@@ -4,7 +4,7 @@ This guide shows how to install ThrottleX and how to make your first rate limite
 
 ## Prerequisites
 
-- Go 1.24 or later.
+- Go 1.26 or later.
 - Redis 6.2 or later. You need Redis only if you use the Redis store.
 
 ## Install ThrottleX

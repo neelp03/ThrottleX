@@ -73,7 +73,7 @@ func expectAllowN(t *testing.T, limiter Limiter, key string, n int, want Result)
 // expectAllowed calls Allow count times and fails the test if any Allowed value is not want.
 func expectAllowed(t *testing.T, limiter Limiter, key string, count int, want bool) {
 	t.Helper()
-	for i := 0; i < count; i++ {
+	for i := range count {
 		got, err := limiter.Allow(context.Background(), key)
 		if err != nil {
 			t.Fatalf("Allow(%q) returned error: %v", key, err)
@@ -90,9 +90,7 @@ func countAllowed(t *testing.T, limiter Limiter, key string, goroutines int) int
 	var allowed atomic.Int64
 	var wg sync.WaitGroup
 	for range goroutines {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			r, err := limiter.Allow(context.Background(), key)
 			if err != nil {
 				t.Errorf("Allow returned error: %v", err)
@@ -101,7 +99,7 @@ func countAllowed(t *testing.T, limiter Limiter, key string, goroutines int) int
 			if r.Allowed {
 				allowed.Add(1)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	return allowed.Load()

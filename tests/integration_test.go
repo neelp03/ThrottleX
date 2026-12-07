@@ -43,7 +43,7 @@ func uniqueKey(t *testing.T) string {
 
 func expectAllowed(t *testing.T, limiter ratelimiter.Limiter, key string, count int, want bool) {
 	t.Helper()
-	for i := 0; i < count; i++ {
+	for i := range count {
 		r, err := limiter.Allow(context.Background(), key)
 		if err != nil {
 			t.Fatalf("Allow returned error: %v", err)
@@ -143,9 +143,7 @@ func TestIntegration_Concurrency(t *testing.T) {
 		var active, maxActive atomic.Int64
 		var wg sync.WaitGroup
 		for range 10 {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				r, err := limiter.Allow(ctx, key)
 				if err != nil {
 					t.Errorf("Allow failed: %v", err)
@@ -166,7 +164,7 @@ func TestIntegration_Concurrency(t *testing.T) {
 				if err := limiter.Release(ctx, key); err != nil {
 					t.Errorf("Release failed: %v", err)
 				}
-			}()
+			})
 		}
 		wg.Wait()
 
@@ -219,9 +217,7 @@ func TestIntegration_DistributedInstances(t *testing.T) {
 				t.Fatalf("NewTokenBucket failed: %v", err)
 			}
 			for range requests {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
+				wg.Go(func() {
 					r, err := limiter.Allow(ctx, key)
 					if err != nil {
 						t.Errorf("Allow failed: %v", err)
@@ -229,7 +225,7 @@ func TestIntegration_DistributedInstances(t *testing.T) {
 					if r.Allowed {
 						allowed.Add(1)
 					}
-				}()
+				})
 			}
 		}
 		wg.Wait()

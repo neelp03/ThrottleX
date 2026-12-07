@@ -26,7 +26,7 @@ jobs:
 
     strategy:
       matrix:
-        go-version: ['1.24.x', 'stable']
+        go-version: ['1.26.x', 'stable']
 
     steps:
       - name: Checkout code
@@ -52,7 +52,7 @@ jobs:
         run: go test -race -v -coverprofile=coverage.out ./...
 
       - name: Upload Coverage to Codecov
-        if: matrix.go-version == '1.24.x'
+        if: matrix.go-version == '1.26.x'
         uses: codecov/codecov-action@v7
         with:
           files: coverage.out
@@ -63,7 +63,5 @@ jobs:
       - name: Build
         run: go build ./...
 
-      # govulncheck needs a newer Go than the minimum version
       - name: Security Scan
-        if: matrix.go-version == 'stable'
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
