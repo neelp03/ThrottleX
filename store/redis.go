@@ -2,50 +2,125 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
-	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-redis/redis/v8"
 )
 
+// Each operation runs as a single Lua script, so it is atomic even when many
+// application instances share the same Redis. Times are passed in microseconds,
+// which keeps them exactly representable as Lua numbers (doubles). Timestamps are
+// written back as the strings they were passed in as, because Lua's tostring
+// keeps only 14 significant digits.
+
+var incrementScript = redis.NewScript(`
+local count = redis.call('INCRBY', KEYS[1], ARGV[1])
+if count < 0 then
+	redis.call('SET', KEYS[1], 0)
+	count = 0
+end
+if redis.call('PTTL', KEYS[1]) < 0 then
+	redis.call('PEXPIRE', KEYS[1], ARGV[2])
+end
+return count
+`)
+
+var slidingWindowScript = redis.NewScript(`
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[2])
+if redis.call('ZCARD', KEYS[1]) >= tonumber(ARGV[3]) then
+	return 0
+end
+redis.call('ZADD', KEYS[1], ARGV[1], ARGV[4])
+redis.call('PEXPIRE', KEYS[1], ARGV[5])
+return 1
+`)
+
+var tokenBucketScript = redis.NewScript(`
+local now = tonumber(ARGV[1])
+local capacity = tonumber(ARGV[2])
+local rate = tonumber(ARGV[3])
+local state = redis.call('HMGET', KEYS[1], 'tokens', 'last_update')
+local tokens = tonumber(state[1])
+local last = tonumber(state[2])
+local last_str = state[2]
+if tokens == nil or last == nil then
+	tokens = capacity
+	last = now
+	last_str = ARGV[1]
+end
+if now > last then
+	tokens = math.min(capacity, tokens + (now - last) / 1e6 * rate)
+	last_str = ARGV[1]
+end
+local allowed = 0
+if tokens >= 1 then
+	tokens = tokens - 1
+	allowed = 1
+end
+redis.call('HSET', KEYS[1], 'tokens', string.format('%.17g', tokens), 'last_update', last_str)
+redis.call('PEXPIRE', KEYS[1], ARGV[4])
+return allowed
+`)
+
+var leakyBucketScript = redis.NewScript(`
+local now = tonumber(ARGV[1])
+local capacity = tonumber(ARGV[2])
+local rate = tonumber(ARGV[3])
+local state = redis.call('HMGET', KEYS[1], 'level', 'last_leak')
+local level = tonumber(state[1])
+local last = tonumber(state[2])
+local last_str = state[2]
+if level == nil or last == nil then
+	level = 0
+	last = now
+	last_str = ARGV[1]
+end
+if now > last then
+	level = math.max(0, level - (now - last) / 1e6 * rate)
+	last_str = ARGV[1]
+end
+local allowed = 0
+if level + 1 <= capacity then
+	level = level + 1
+	allowed = 1
+end
+redis.call('HSET', KEYS[1], 'level', string.format('%.17g', level), 'last_leak', last_str)
+redis.call('PEXPIRE', KEYS[1], ARGV[4])
+return allowed
+`)
+
 // RedisStore is a Redis-based implementation of the Store interface.
+//
+// Limiters using a RedisStore compute time from the local clock, so the clocks
+// of instances sharing one Redis should be kept in sync (e.g. with NTP).
 type RedisStore struct {
 	client *redis.Client
 	ctx    context.Context
+
+	// memberPrefix and seq make sliding window entries unique across instances,
+	// so two requests recorded in the same microsecond are both counted.
+	memberPrefix string
+	seq          atomic.Uint64
 }
 
 // NewRedisStore creates a new RedisStore with the given Redis client.
 func NewRedisStore(client *redis.Client) *RedisStore {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b) // crypto/rand.Read never returns an error
 	return &RedisStore{
-		client: client,
-		ctx:    context.Background(),
+		client:       client,
+		ctx:          context.Background(),
+		memberPrefix: hex.EncodeToString(b),
 	}
 }
 
 // Increment increments the counter for the given key by delta in Redis.
 func (r *RedisStore) Increment(key string, delta int64, expiration time.Duration) (int64, error) {
-	script := redis.NewScript(`
-        local count = redis.call('INCRBY', KEYS[1], ARGV[1])
-        if tonumber(count) < 0 then
-            redis.call('SET', KEYS[1], 0)
-            count = 0
-        end
-        if tonumber(count) == tonumber(ARGV[1]) then
-            redis.call('EXPIRE', KEYS[1], ARGV[2])
-        end
-        return count
-    `)
-
-	result, err := script.Run(r.ctx, r.client, []string{key}, delta, int64(expiration.Seconds())).Result()
-	if err != nil {
-		return 0, err
-	}
-	count, ok := result.(int64)
-	if !ok {
-		return 0, fmt.Errorf("unexpected result type: %T", result)
-	}
-	return count, nil
+	return incrementScript.Run(r.ctx, r.client, []string{key}, delta, milliseconds(expiration)).Int64()
 }
 
 // GetCounter retrieves the current value of the counter.
@@ -53,156 +128,40 @@ func (r *RedisStore) GetCounter(key string) (int64, error) {
 	count, err := r.client.Get(r.ctx, key).Int64()
 	if err == redis.Nil {
 		return 0, nil
-	} else if err != nil {
-		return 0, err
 	}
-	return count, nil
+	return count, err
 }
 
-// AddTimestamp adds a timestamp to a sorted set associated with the key.
-func (r *RedisStore) AddTimestamp(key string, timestamp int64, expiration time.Duration) error {
-	err := r.client.ZAdd(r.ctx, key, &redis.Z{
-		Score:  float64(timestamp),
-		Member: timestamp,
-	}).Err()
-	if err != nil {
-		return err
-	}
-
-	// Set the expiration on the key
-	err = r.client.Expire(r.ctx, key, expiration).Err()
-	if err != nil {
-		return err
-	}
-
-	return nil
+// SlidingWindow records a request at now if fewer than limit requests were recorded in (now-window, now].
+func (r *RedisStore) SlidingWindow(key string, now time.Time, window time.Duration, limit int64) (bool, error) {
+	member := fmt.Sprintf("%s-%d", r.memberPrefix, r.seq.Add(1))
+	return runBool(r.ctx, r.client, slidingWindowScript, key,
+		now.UnixMicro(), now.Add(-window).UnixMicro(), limit, member, milliseconds(window))
 }
 
-// CountTimestamps counts the number of timestamps within the given range [start, end].
-func (r *RedisStore) CountTimestamps(key string, start int64, end int64) (int64, error) {
-	// Remove timestamps that are older than the start time
-	err := r.client.ZRemRangeByScore(r.ctx, key, "0", fmt.Sprintf("(%d", start)).Err()
-	if err != nil {
-		return 0, err
-	}
-
-	// Count the number of timestamps within the score range
-	count, err := r.client.ZCount(r.ctx, key, fmt.Sprintf("%d", start), fmt.Sprintf("%d", end)).Result()
-	if err != nil {
-		return 0, err
-	}
-	return count, nil
+// TokenBucket refills the bucket based on elapsed time and takes one token if available.
+func (r *RedisStore) TokenBucket(key string, now time.Time, capacity, refillRate float64) (bool, error) {
+	return runBool(r.ctx, r.client, tokenBucketScript, key,
+		now.UnixMicro(), capacity, refillRate, milliseconds(bucketTTL(capacity, refillRate)))
 }
 
-// GetTokenBucket retrieves the current state of the token bucket.
-func (r *RedisStore) GetTokenBucket(key string) (*TokenBucketState, error) {
-	// Use HGETALL to get all fields in the hash
-	result, err := r.client.HGetAll(r.ctx, key).Result()
-	if err != nil {
-		return nil, err
-	}
-	if len(result) == 0 {
-		// Key does not exist
-		return nil, nil
-	}
-
-	tokensStr, ok := result["tokens"]
-	if !ok {
-		return nil, fmt.Errorf("tokens field missing in Redis hash")
-	}
-	lastUpdateStr, ok := result["last_update"]
-	if !ok {
-		return nil, fmt.Errorf("last_update field missing in Redis hash")
-	}
-
-	tokens, err := strconv.ParseFloat(tokensStr, 64)
-	if err != nil {
-		return nil, err
-	}
-	lastUpdateTime, err := strconv.ParseInt(lastUpdateStr, 10, 64)
-	if err != nil {
-		return nil, err
-	}
-
-	return &TokenBucketState{
-		Tokens:         tokens,
-		LastUpdateTime: lastUpdateTime,
-	}, nil
+// LeakyBucket drains the bucket based on elapsed time and adds one request if there is room.
+func (r *RedisStore) LeakyBucket(key string, now time.Time, capacity int64, leakRate float64) (bool, error) {
+	return runBool(r.ctx, r.client, leakyBucketScript, key,
+		now.UnixMicro(), capacity, leakRate, milliseconds(bucketTTL(float64(capacity), leakRate)))
 }
 
-// SetTokenBucket updates the state of the token bucket.
-func (r *RedisStore) SetTokenBucket(key string, state *TokenBucketState, expiration time.Duration) error {
-	// Use HMSET to set multiple fields in the hash
-	err := r.client.HMSet(r.ctx, key, map[string]interface{}{
-		"tokens":      state.Tokens,
-		"last_update": state.LastUpdateTime,
-	}).Err()
+// runBool runs a script that returns 1 (allowed) or 0 (denied).
+func runBool(ctx context.Context, client *redis.Client, script *redis.Script, key string, args ...interface{}) (bool, error) {
+	result, err := script.Run(ctx, client, []string{key}, args...).Int64()
 	if err != nil {
-		return err
+		return false, err
 	}
-
-	// Set the expiration on the key
-	err = r.client.Expire(r.ctx, key, expiration).Err()
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return result == 1, nil
 }
 
-// GetLeakyBucket retrieves the current state of the leaky bucket.
-func (r *RedisStore) GetLeakyBucket(key string) (*LeakyBucketState, error) {
-	// Use HGETALL to get all fields in the hash
-	result, err := r.client.HGetAll(r.ctx, key).Result()
-	if err != nil {
-		return nil, err
-	}
-	if len(result) == 0 {
-		// Key does not exist
-		return nil, nil
-	}
-
-	queueStr, ok := result["queue"]
-	if !ok {
-		return nil, fmt.Errorf("queue field missing in Redis hash")
-	}
-	lastLeakTimeStr, ok := result["last_leak_time"]
-	if !ok {
-		return nil, fmt.Errorf("last_leak_time field missing in Redis hash")
-	}
-
-	queue, err := strconv.Atoi(queueStr)
-	if err != nil {
-		return nil, err
-	}
-	lastLeakTimeInt, err := strconv.ParseInt(lastLeakTimeStr, 10, 64)
-	if err != nil {
-		return nil, err
-	}
-	lastLeakTime := time.Unix(0, lastLeakTimeInt)
-
-	return &LeakyBucketState{
-		Queue:        queue,
-		LastLeakTime: lastLeakTime,
-	}, nil
-}
-
-// SetLeakyBucket updates the state of the leaky bucket.
-func (r *RedisStore) SetLeakyBucket(key string, state *LeakyBucketState, expiration time.Duration) error {
-	// Use HMSET to set multiple fields in the hash
-	err := r.client.HMSet(r.ctx, key, map[string]interface{}{
-		"queue":          state.Queue,
-		"last_leak_time": state.LastLeakTime.UnixNano(),
-	}).Err()
-	if err != nil {
-		return err
-	}
-
-	// Set the expiration on the key
-	err = r.client.Expire(r.ctx, key, expiration).Err()
-	if err != nil {
-		return err
-	}
-
-	return nil
+// milliseconds converts d to whole milliseconds, rounding up to at least 1,
+// since Redis rejects or immediately expires keys with a TTL of zero.
+func milliseconds(d time.Duration) int64 {
+	return max(1, (d + time.Millisecond - 1).Milliseconds())
 }

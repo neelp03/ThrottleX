@@ -10,7 +10,7 @@
 
 ## **Overview**
 
-ThrottleX is an advanced, flexible rate-limiting library designed to handle high traffic loads across distributed environments. Built in Go, ThrottleX combines multiple rate-limiting algorithms with concurrency control to ensure efficient API request management and system stability.
+ThrottleX is a flexible rate-limiting library for Go. It offers several rate-limiting algorithms and a concurrency limiter, backed by an in-memory store for a single process or Redis for limits shared across many instances.
 
 For more detailed setup instructions and examples, visit the **[ThrottleX Wiki](https://github.com/neelp03/ThrottleX/wiki)**.
 
@@ -18,23 +18,20 @@ For more detailed setup instructions and examples, visit the **[ThrottleX Wiki](
 
 ## **Key Features**
 
-- **Enhanced Rate Limiting Algorithms**:
+- **Rate Limiting Algorithms**:
   - Fixed Window
   - Sliding Window
   - Token Bucket
-  - Leaky Bucket with Concurrency Limiting (new in `v1.0.0-rc2`)
+  - Leaky Bucket
+- **Concurrency Limiter**: caps the number of in-flight requests per key.
 
 - **Multiple Storage Options**:
-  - In-Memory Store
-  - Redis Store, optimized for distributed setups
+  - In-Memory Store, for a single process
+  - Redis Store, for limits shared across instances. Every operation runs as a single atomic Lua script, so instances never race each other.
 
-- **Optimized for Performance**:
-  - Concurrency control with goroutines and mutex management.
-  - Customizable request limits, intervals, and policies.
-  - Efficient memory management and optimized Redis configuration.
-
-- **Real-Time Monitoring**:
-  - Integrated with Prometheus for metrics collection and Grafana for visualization.
+- **Lightweight**:
+  - Limiters and the in-memory store start no background goroutines.
+  - Any key up to 256 bytes works, including IPv4/IPv6 addresses, emails and API keys.
 
 ---
 
@@ -55,23 +52,37 @@ See the **[Installation and Setup Wiki Page](https://github.com/neelp03/Throttle
 ### Example Initialization
 
 ```go
+package main
+
 import (
+    "log"
+
+    "github.com/go-redis/redis/v8"
     "github.com/neelp03/throttlex/ratelimiter"
     "github.com/neelp03/throttlex/store"
 )
 
 func main() {
+    redisClient := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
     redisStore := store.NewRedisStore(redisClient)
-    limiter, err := ratelimiter.NewLeakyBucketLimiter(redisStore, 100, time.Second, 5) // Capacity: 100, Leak rate: 1 req/sec, Concurrency: 5
+
+    // Allow bursts of up to 10 requests, refilling 5 tokens per second
+    limiter, err := ratelimiter.NewTokenBucketLimiter(redisStore, 10, 5)
     if err != nil {
         log.Fatalf("Failed to initialize rate limiter: %v", err)
     }
 
-    if allowed, _ := limiter.Allow("client-id"); allowed {
+    allowed, err := limiter.Allow("client-id")
+    if err != nil {
+        log.Printf("Rate limiter error: %v", err)
+    }
+    if allowed {
         // Process request
     }
 }
 ```
+
+Use `store.NewMemoryStore()` instead of Redis for a single process. When several instances share a Redis, keep their clocks in sync (e.g. with NTP), since limiters use the local clock.
 
 For more example integrations, visit the **[Examples Wiki Page](https://github.com/neelp03/ThrottleX/wiki/ThrottleX-Examples)**.
 
@@ -84,7 +95,8 @@ ThrottleX offers the following algorithms to adapt to various rate-limiting need
 - **Fixed Window Limiter**: Limits requests within set time frames.
 - **Sliding Window Limiter**: Smoothes out request patterns over sliding intervals.
 - **Token Bucket Limiter**: Allows bursts while limiting sustained traffic.
-- **Leaky Bucket Limiter** (new): Controls request processing rate with a concurrency limiter to prevent overloads.
+- **Leaky Bucket Limiter**: Lets requests through at a steady rate, absorbing bursts up to the bucket's capacity.
+- **Concurrency Limiter**: Limits how many requests per key are in progress at once. Call `Release` when each request finishes.
 
 For detailed information, see the **[Rate Limiting Algorithms Wiki Page](https://github.com/neelp03/ThrottleX/wiki/Rate-Limiting-Algorithms-in-ThrottleX)**.
 

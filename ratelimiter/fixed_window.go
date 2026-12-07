@@ -13,6 +13,7 @@ type FixedWindowLimiter struct {
 	store  store.Store   // Storage backend to keep track of request counts
 	limit  int           // Maximum number of requests allowed in the window
 	window time.Duration // Duration of the fixed time window
+	now    clock
 }
 
 // NewFixedWindowLimiter creates a new instance of FixedWindowLimiter.
@@ -31,6 +32,7 @@ func NewFixedWindowLimiter(store store.Store, limit int, window time.Duration) (
 		store:  store,
 		limit:  limit,
 		window: window,
+		now:    time.Now,
 	}, nil
 }
 
@@ -41,9 +43,7 @@ func (l *FixedWindowLimiter) Allow(key string) (bool, error) {
 		return false, err
 	}
 
-	// Proceed with rate limiting if input validation passes
-	windowKey := l.getWindowKey(key)
-	count, err := l.store.Increment(windowKey, 1, l.window) // Added '1' as delta parameter
+	count, err := l.store.Increment(l.getWindowKey(key), 1, l.window)
 	if err != nil {
 		return false, err
 	}
@@ -57,8 +57,8 @@ func (l *FixedWindowLimiter) Allow(key string) (bool, error) {
 // getWindowKey generates a unique key for the current time window and client key.
 func (l *FixedWindowLimiter) getWindowKey(key string) string {
 	// Calculate the current window number based on the time
-	windowNumber := time.Now().Unix() / int64(l.window.Seconds())
+	windowNumber := l.now().UnixNano() / l.window.Nanoseconds()
 
 	// Combine the client key with the window number to form a unique key
-	return key + ":" + strconv.FormatInt(windowNumber, 10)
+	return fixedWindowPrefix + key + ":" + strconv.FormatInt(windowNumber, 10)
 }

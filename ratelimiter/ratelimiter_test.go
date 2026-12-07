@@ -1,6 +1,7 @@
 package ratelimiter
 
 import (
+	"runtime"
 	"testing"
 	"time"
 
@@ -112,5 +113,49 @@ func TestNewRateLimiter(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestLimiters_ShareStoreWithoutCollisions(t *testing.T) {
+	// Before the fix, limiters wrote to the same store key for the same client
+	// key, so one limiter's state could corrupt another's.
+	s := store.NewMemoryStore()
+	fw, _ := NewFixedWindowLimiter(s, 1, time.Minute)
+	sw, _ := NewSlidingWindowLimiter(s, 1, time.Minute)
+	tb, _ := NewTokenBucketLimiter(s, 1, 0.001)
+	lb, _ := NewLeakyBucketLimiter(s, 1, 0.001)
+	cl, _ := NewConcurrencyLimiter(s, 1)
+
+	limiters := []RateLimiter{fw, sw, tb, lb, cl}
+	for _, limiter := range limiters {
+		expectAllow(t, limiter, "user1", true)
+	}
+	for _, limiter := range limiters {
+		expectAllow(t, limiter, "user1", false)
+	}
+}
+
+func TestLimiters_StartNoGoroutines(t *testing.T) {
+	before := runtime.NumGoroutine()
+
+	// Before the fix, each limiter started a cleanup goroutine, and each token
+	// or leaky bucket write to a MemoryStore started another one.
+	s := store.NewMemoryStore()
+	fw, _ := NewFixedWindowLimiter(s, 1e9, time.Minute)
+	sw, _ := NewSlidingWindowLimiter(s, 1e9, time.Minute)
+	tb, _ := NewTokenBucketLimiter(s, 1e9, 1e9)
+	lb, _ := NewLeakyBucketLimiter(s, 1e9, 1e9)
+	cl, _ := NewConcurrencyLimiter(s, 1e9)
+
+	for range 1000 {
+		for _, limiter := range []RateLimiter{fw, sw, tb, lb, cl} {
+			if _, err := limiter.Allow("user1"); err != nil {
+				t.Fatalf("Allow failed: %v", err)
+			}
+		}
+	}
+
+	if added := runtime.NumGoroutine() - before; added > 0 {
+		t.Errorf("limiters started %d goroutines", added)
 	}
 }
