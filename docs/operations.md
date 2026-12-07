@@ -98,7 +98,11 @@ The limiter does not call observers for requests with a key or `n` that is not v
 
 ## Metrics with OpenTelemetry
 
-The package `otelmetrics` makes an observer that records OpenTelemetry metrics.
+The package `otelmetrics` makes an observer that records OpenTelemetry metrics. It is a separate module. Install it:
+
+```bash
+go get github.com/neelp03/throttlex/otelmetrics/v2@latest
+```
 
 ```go
 observer, err := otelmetrics.NewObserver(otel.Meter("my-service"))
@@ -136,7 +140,7 @@ import (
     "go.opentelemetry.io/otel/exporters/prometheus"
     sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 
-    "github.com/neelp03/throttlex/v2/otelmetrics"
+    "github.com/neelp03/throttlex/otelmetrics/v2"
     "github.com/neelp03/throttlex/v2/ratelimiter"
     "github.com/neelp03/throttlex/v2/store"
 )

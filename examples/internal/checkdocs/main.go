@@ -48,9 +48,9 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/status"
 
-	"github.com/neelp03/throttlex/v2/grpclimit"
+	"github.com/neelp03/throttlex/grpclimit/v2"
 	"github.com/neelp03/throttlex/v2/httplimit"
-	"github.com/neelp03/throttlex/v2/otelmetrics"
+	"github.com/neelp03/throttlex/otelmetrics/v2"
 	"github.com/neelp03/throttlex/v2/ratelimiter"
 	"github.com/neelp03/throttlex/v2/store"
 	"github.com/redis/go-redis/v9"

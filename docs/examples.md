@@ -167,7 +167,7 @@ import (
     "google.golang.org/grpc/health"
     healthpb "google.golang.org/grpc/health/grpc_health_v1"
 
-    "github.com/neelp03/throttlex/v2/grpclimit"
+    "github.com/neelp03/throttlex/grpclimit/v2"
     "github.com/neelp03/throttlex/v2/ratelimiter"
     "github.com/neelp03/throttlex/v2/store"
 )

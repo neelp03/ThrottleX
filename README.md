@@ -25,6 +25,13 @@ Install ThrottleX. It needs Go 1.26 or later.
 go get github.com/neelp03/throttlex/v2/ratelimiter@latest
 ```
 
+The gRPC interceptors and the OpenTelemetry metrics are separate modules. Thus, the main module depends only on the Redis client. Install them only if you use them:
+
+```bash
+go get github.com/neelp03/throttlex/grpclimit/v2@latest
+go get github.com/neelp03/throttlex/otelmetrics/v2@latest
+```
+
 This HTTP server permits 100 requests for each client IP address in each minute. It does not need Redis.
 
 ```go

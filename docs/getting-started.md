@@ -16,7 +16,13 @@ This guide shows how to install ThrottleX and how to make your first rate limite
    go get github.com/neelp03/throttlex/v2/ratelimiter@latest
    ```
 
-3. If you use the packages `httplimit`, `grpclimit` or `otelmetrics`, add their imports to your code. Then run `go mod tidy`.
+3. If you use the gRPC interceptors or the OpenTelemetry metrics, also install their modules. They are separate modules, so that the main module depends only on the Redis client.
+
+   | Package | Install command |
+   |---|---|
+   | `ratelimiter`, `store`, `httplimit` | `go get github.com/neelp03/throttlex/v2/ratelimiter@latest` |
+   | `grpclimit` | `go get github.com/neelp03/throttlex/grpclimit/v2@latest` |
+   | `otelmetrics` | `go get github.com/neelp03/throttlex/otelmetrics/v2@latest` |
 
 ## Select a Store
 

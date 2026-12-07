@@ -87,8 +87,15 @@ Miniredis does not run the Lua scripts exactly as Redis does. Before you change 
 | `ratelimiter` | Each limiter. These tests use a fake clock, so they do not wait. |
 | `store` | Each store. The same tests run on the memory store, the Redis store and the deny cache. |
 | `httplimit` | The HTTP middleware, with `httptest`. |
-| `grpclimit` | The gRPC interceptors, with an in-process gRPC server. |
-| `otelmetrics` | The metrics, with the OpenTelemetry SDK. |
+| `grpclimit` | The gRPC interceptors, with an in-process gRPC server. This is a separate module. |
+| `otelmetrics` | The metrics, with the OpenTelemetry SDK. This is a separate module. |
+
+`grpclimit` and `otelmetrics` are separate modules, so `go test ./...` in the root directory does not test them. Run their tests in their directories:
+
+```bash
+(cd grpclimit && go test -race ./...)
+(cd otelmetrics && go test -race ./...)
+```
 | `tests` | All parts together, with real time. |
 
 ---
@@ -203,17 +210,24 @@ These rules apply to Markdown files and to doc comments in Go code.
 Only maintainers make releases.
 
 1. In [CHANGELOG.md](CHANGELOG.md), change the heading `## [Unreleased]` to `## [vX.Y.Z] - YYYY-MM-DD`.
-2. Commit the change to the `main` branch.
-3. Make a tag and push it:
+2. In `grpclimit/go.mod` and `otelmetrics/go.mod`, change the version of `github.com/neelp03/throttlex/v2` to `vX.Y.Z`:
+
+   ```bash
+   (cd grpclimit && go mod edit -require=github.com/neelp03/throttlex/v2@vX.Y.Z)
+   (cd otelmetrics && go mod edit -require=github.com/neelp03/throttlex/v2@vX.Y.Z)
+   ```
+
+3. Commit the changes to the `main` branch.
+4. Make a tag and push it:
 
    ```bash
    git tag vX.Y.Z
    git push origin vX.Y.Z
    ```
 
-4. The release workflow runs the tests, makes the GitHub release with the notes from the changelog, and tells the Go module proxy about the version.
+5. The release workflow runs the tests, makes the GitHub release with the notes from the changelog, and tags the integration modules as `grpclimit/vX.Y.Z` and `otelmetrics/vX.Y.Z`. Then it tells the Go module proxy about the three versions.
 
-> **NOTE:** The release fails if CHANGELOG.md has no section for the tag.
+> **NOTE:** The release fails if CHANGELOG.md has no section for the tag, or if an integration module does not require `vX.Y.Z`.
 
 ---
 

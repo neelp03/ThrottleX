@@ -36,6 +36,8 @@ This guide tells how to change your code from ThrottleX v1 to ThrottleX v2.
    | `github.com/neelp03/throttlex/store` | `github.com/neelp03/throttlex/v2/store` |
    | `github.com/go-redis/redis/v8` | `github.com/redis/go-redis/v9` |
 
+   The gRPC interceptors and the OpenTelemetry metrics are new in v2. Their import paths are `github.com/neelp03/throttlex/grpclimit/v2` and `github.com/neelp03/throttlex/otelmetrics/v2`.
+
 3. Change the names of the constructors. Use the table in [Summary of Changes](#summary-of-changes).
 
 4. Change each call to `Allow`. Give a context, and read `Allowed` from the result.

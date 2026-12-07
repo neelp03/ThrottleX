@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 ### Changed
+- **Separate modules for gRPC and OpenTelemetry**: The packages `grpclimit` and `otelmetrics` are now separate modules. The main module depends only on the Redis client. Change your imports:
+
+  | Old import (v2.0.0) | New import |
+  |---|---|
+  | `github.com/neelp03/throttlex/v2/grpclimit` | `github.com/neelp03/throttlex/grpclimit/v2` |
+  | `github.com/neelp03/throttlex/v2/otelmetrics` | `github.com/neelp03/throttlex/otelmetrics/v2` |
+
 - **Redis time**: The Redis store now uses the clock of the Redis server. The clocks of the computers that use the same Redis server do not have to be synchronized. To use the time of the limiter, for example in tests with a fake clock, use `store.WithLocalTime`. The fixed window still uses the local clock to select its window.
 
 ## [v2.0.0] - 2026-12-07

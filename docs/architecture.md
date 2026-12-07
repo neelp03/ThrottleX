@@ -12,6 +12,8 @@ ThrottleX has these packages:
 - **`grpclimit`** contains the gRPC interceptors. They use a limiter for each call.
 - **`otelmetrics`** contains an observer that records OpenTelemetry metrics.
 
+The packages `grpclimit` and `otelmetrics` are separate modules: `github.com/neelp03/throttlex/grpclimit/v2` and `github.com/neelp03/throttlex/otelmetrics/v2`. Thus, the main module does not depend on gRPC or OpenTelemetry. Each release has the same version for the three modules.
+
 ```mermaid
 flowchart LR
     App[Your application] -->|"Allow(ctx, key)"| Limiter

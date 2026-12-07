@@ -239,6 +239,12 @@ func main() {
 
 The package `grpclimit` contains interceptors for gRPC servers. Use `UnaryServerInterceptor` for unary calls and `StreamServerInterceptor` for streams.
 
+`grpclimit` is a separate module. Install it:
+
+```bash
+go get github.com/neelp03/throttlex/grpclimit/v2@latest
+```
+
 ```go
 limiter, err := ratelimiter.NewTokenBucket(redisStore, 20, 10)
 if err != nil {
