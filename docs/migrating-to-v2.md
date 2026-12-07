@@ -22,10 +22,10 @@ This guide tells how to change your code from ThrottleX v1 to ThrottleX v2.
 
 ## Procedure
 
-1. Change the module in your `go.mod` file:
+1. Add the v2 module to your `go.mod` file:
 
    ```bash
-   go get github.com/neelp03/throttlex/v2
+   go get github.com/neelp03/throttlex/v2/ratelimiter@latest
    ```
 
 2. Change the import paths in your code:
@@ -77,7 +77,8 @@ This guide tells how to change your code from ThrottleX v1 to ThrottleX v2.
 
 8. If you wrote your own store, implement the new `store.Store` interface. Read [Write a New Store](architecture.md#write-a-new-store).
 
-9. Run your tests.
+9. Run `go mod tidy`. It removes the v1 module from your `go.mod` file.
+10. Run your tests.
 
 ## Changes in Behavior
 
