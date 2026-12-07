@@ -1,12 +1,13 @@
 package store
 
 import (
+	"context"
 	"os"
 	"testing"
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
-	"github.com/go-redis/redis/v8"
+	"github.com/redis/go-redis/v9"
 )
 
 // newTestRedisClient connects to the Redis server at REDIS_ADDR, or to an
@@ -58,20 +59,19 @@ func TestRedisStore_ClosedClient(t *testing.T) {
 	client := newTestRedisClient(t)
 	s := NewRedisStore(client)
 	_ = client.Close()
+	ctx := context.Background()
+	now := time.Now()
 
-	if _, err := s.Increment("key", 1, time.Minute); err == nil {
-		t.Error("Increment: expected error from closed client")
+	if _, _, err := s.Counter(ctx, "key", 1, 1, time.Minute); err == nil {
+		t.Error("Counter: expected error from closed client")
 	}
-	if _, err := s.GetCounter("key"); err == nil {
-		t.Error("GetCounter: expected error from closed client")
-	}
-	if _, err := s.SlidingWindow("key", time.Now(), time.Minute, 1); err == nil {
+	if _, err := s.SlidingWindow(ctx, "key", now, time.Minute, 1, 1); err == nil {
 		t.Error("SlidingWindow: expected error from closed client")
 	}
-	if _, err := s.TokenBucket("key", time.Now(), 1, 1); err == nil {
+	if _, err := s.TokenBucket(ctx, "key", now, 1, 1, 1); err == nil {
 		t.Error("TokenBucket: expected error from closed client")
 	}
-	if _, err := s.LeakyBucket("key", time.Now(), 1, 1); err == nil {
+	if _, err := s.LeakyBucket(ctx, "key", now, 1, 1, 1); err == nil {
 		t.Error("LeakyBucket: expected error from closed client")
 	}
 }
@@ -79,26 +79,48 @@ func TestRedisStore_ClosedClient(t *testing.T) {
 func TestRedisStore_KeysExpire(t *testing.T) {
 	client := newTestRedisClient(t)
 	s := NewRedisStore(client)
+	ctx := context.Background()
 	key := uniqueKey(t)
 	now := time.Now()
 
-	if _, err := s.SlidingWindow(key+":sw", now, time.Minute, 1); err != nil {
+	if _, _, err := s.Counter(ctx, key+":c", 1, 10, time.Minute); err != nil {
+		t.Fatalf("Counter failed: %v", err)
+	}
+	if _, err := s.SlidingWindow(ctx, key+":sw", now, time.Minute, 1, 1); err != nil {
 		t.Fatalf("SlidingWindow failed: %v", err)
 	}
-	if _, err := s.TokenBucket(key+":tb", now, 10, 1); err != nil {
+	if _, err := s.TokenBucket(ctx, key+":tb", now, 1, 10, 1); err != nil {
 		t.Fatalf("TokenBucket failed: %v", err)
 	}
-	if _, err := s.LeakyBucket(key+":lb", now, 10, 1); err != nil {
+	if _, err := s.LeakyBucket(ctx, key+":lb", now, 1, 10, 1); err != nil {
 		t.Fatalf("LeakyBucket failed: %v", err)
 	}
 
-	for _, k := range []string{key + ":sw", key + ":tb", key + ":lb"} {
-		ttl, err := client.PTTL(client.Context(), k).Result()
+	for _, k := range []string{key + ":c", key + ":sw", key + ":tb", key + ":lb"} {
+		ttl, err := client.PTTL(ctx, k).Result()
 		if err != nil {
 			t.Fatalf("PTTL failed: %v", err)
 		}
-		if ttl <= 0 || ttl > 11*time.Second+time.Minute {
-			t.Errorf("%s: TTL = %v, want a positive TTL bounded by the bucket's refill time", k, ttl)
+		if ttl <= 0 || ttl > time.Minute {
+			t.Errorf("%s: TTL = %v, want a positive TTL of at most one minute", k, ttl)
 		}
+	}
+}
+
+func TestRedisStore_ClusterClient(t *testing.T) {
+	// Each script uses one key, so a cluster client works. miniredis acts as a one-node cluster.
+	if os.Getenv("REDIS_ADDR") != "" {
+		t.Skip("REDIS_ADDR is not a cluster")
+	}
+	client := redis.NewClusterClient(&redis.ClusterOptions{Addrs: []string{sharedMiniredis(t).Addr()}})
+	t.Cleanup(func() { _ = client.Close() })
+	s := NewRedisStore(client)
+
+	r, err := s.TokenBucket(context.Background(), uniqueKey(t), time.Now(), 1, 2, 1)
+	if err != nil {
+		t.Fatalf("TokenBucket failed: %v", err)
+	}
+	if !r.Allowed || r.Remaining != 1 {
+		t.Errorf("TokenBucket = %+v, want Allowed with 1 remaining", r)
 	}
 }

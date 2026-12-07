@@ -1,76 +1,82 @@
 package ratelimiter
 
 import (
+	"context"
 	"errors"
 	"time"
 
-	"github.com/neelp03/throttlex/store"
+	"github.com/neelp03/throttlex/v2/store"
 )
 
-// concurrencyTTL is the maximum time that a slot count stays in the store.
-// If a caller does not call Release, the slot becomes free after this time.
+// concurrencyTTL is the maximum time that a slot count stays in the store
+// after its last change. If a caller does not call Release, the slots become
+// free after this time.
 const concurrencyTTL = 24 * time.Hour
 
-// ConcurrencyLimiter limits the number of requests for each key that are in
-// progress at the same time. Each request uses one slot. Call Release when
-// the request is complete. Release makes the slot free again.
-type ConcurrencyLimiter struct {
-	store         store.Store // Storage backend to keep track of concurrency counts
-	maxConcurrent int64       // Maximum number of concurrent requests
+// Concurrency limits the number of requests for each key that are in
+// progress at the same time. Each unit of a request uses one slot.
+// Call Release when the request is complete. Release makes the slot free again.
+type Concurrency struct {
+	base
+	limit int64
 }
 
-// NewConcurrencyLimiter makes a ConcurrencyLimiter. It permits maxConcurrent
-// requests in progress for each key.
-func NewConcurrencyLimiter(store store.Store, maxConcurrent int64) (*ConcurrencyLimiter, error) {
-	if maxConcurrent <= 0 {
-		return nil, errors.New("maxConcurrent must be greater than zero")
+// NewConcurrency makes a Concurrency limiter. It permits limit slots in use
+// for each key at the same time.
+func NewConcurrency(s store.Store, limit int, opts ...Option) (*Concurrency, error) {
+	if limit <= 0 {
+		return nil, errors.New("ratelimiter: limit must be greater than zero")
 	}
-	if store == nil {
-		return nil, errors.New("store cannot be nil")
-	}
-
-	return &ConcurrencyLimiter{
-		store:         store,
-		maxConcurrent: maxConcurrent,
-	}, nil
-}
-
-// Allow gets a slot for the key. It returns true if a slot is free.
-// After each call that returns true, you must call Release one time.
-// Use defer to make sure that Release runs.
-func (cl *ConcurrencyLimiter) Allow(key string) (bool, error) {
-	// Input validation
-	if err := validateKey(key); err != nil {
-		return false, err
-	}
-
-	count, err := cl.store.Increment(concurrencyPrefix+key, 1, concurrencyTTL)
+	b, err := newBase(s, "cc", opts)
 	if err != nil {
-		return false, err
+		return nil, err
+	}
+	return &Concurrency{base: b, limit: int64(limit)}, nil
+}
+
+// Allow gets one slot for the key.
+// After each call that returns Allowed, you must call Release one time.
+func (l *Concurrency) Allow(ctx context.Context, key string) (Result, error) {
+	return l.AllowN(ctx, key, 1)
+}
+
+// AllowN gets n slots for the key, if n slots are free.
+// After each call that returns Allowed, you must call ReleaseN with the same n.
+func (l *Concurrency) AllowN(ctx context.Context, key string, n int) (Result, error) {
+	storeKey, err := l.storeKey(key)
+	if err != nil {
+		return Result{}, err
+	}
+	if err := checkN(n, l.limit); err != nil {
+		return Result{}, err
 	}
 
-	if count > cl.maxConcurrent {
-		// Exceeded limit, give the slot back
-		if _, err := cl.store.Increment(concurrencyPrefix+key, -1, concurrencyTTL); err != nil {
-			return false, err
-		}
-		return false, nil
+	allowed, inUse, err := l.store.Counter(ctx, storeKey, int64(n), l.limit, concurrencyTTL)
+	if err != nil {
+		return Result{}, err
 	}
-
-	return true, nil
+	return Result{Allowed: allowed, Limit: l.limit, Remaining: l.limit - inUse}, nil
 }
 
 // Release makes one slot of the key free. Call it when a request is complete.
-// If no slots are in use, Release does nothing.
-func (cl *ConcurrencyLimiter) Release(key string) error {
-	if err := validateKey(key); err != nil {
-		return err
-	}
-	_, err := cl.store.Increment(concurrencyPrefix+key, -1, concurrencyTTL)
-	return err
+func (l *Concurrency) Release(ctx context.Context, key string) error {
+	return l.ReleaseN(ctx, key, 1)
 }
 
-// StopCleanup does nothing. It is only for compatibility with earlier versions.
+// ReleaseN makes n slots of the key free. If fewer than n slots are in use,
+// ReleaseN makes all slots free.
 //
-// Deprecated: The limiter does not start goroutines. Remove calls to this method.
-func (cl *ConcurrencyLimiter) StopCleanup() {}
+// ReleaseN runs also when ctx is canceled or past its deadline, because a
+// slot that is not released stays in use. Thus you can give it the context
+// of a request that the client has canceled.
+func (l *Concurrency) ReleaseN(ctx context.Context, key string, n int) error {
+	storeKey, err := l.storeKey(key)
+	if err != nil {
+		return err
+	}
+	if err := checkN(n, l.limit); err != nil {
+		return err
+	}
+	_, _, err = l.store.Counter(context.WithoutCancel(ctx), storeKey, -int64(n), l.limit, concurrencyTTL)
+	return err
+}

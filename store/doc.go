@@ -10,5 +10,6 @@
 // Each operation of a backend is atomic. When many goroutines or many
 // processes use the same key at the same time, the limits stay correct.
 //
-// To use a different database, write a type that implements [Store].
+// The scripts of RedisStore each use one key, so RedisStore also works with
+// Redis Cluster. To use a different database, write a type that implements [Store].
 package store

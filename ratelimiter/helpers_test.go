@@ -1,12 +1,14 @@
 package ratelimiter
 
 import (
+	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/neelp03/throttlex/store"
+	"github.com/neelp03/throttlex/v2/store"
 )
 
 // fakeClock is a manually advanced clock, safe for concurrent use.
@@ -31,79 +33,90 @@ func (c *fakeClock) Advance(d time.Duration) {
 	c.now = c.now.Add(d)
 }
 
+// withClock makes a limiter use the clock.
+func withClock(c *fakeClock) Option {
+	return func(o *options) { o.now = c.Now }
+}
+
 // errorStore is a Store whose every operation fails.
 type errorStore struct{}
 
 var errStore = errors.New("store error")
 
-func (errorStore) Increment(string, int64, time.Duration) (int64, error) { return 0, errStore }
-func (errorStore) GetCounter(string) (int64, error)                      { return 0, errStore }
-func (errorStore) SlidingWindow(string, time.Time, time.Duration, int64) (bool, error) {
-	return false, errStore
+func (errorStore) Counter(context.Context, string, int64, int64, time.Duration) (bool, int64, error) {
+	return false, 0, errStore
 }
-func (errorStore) TokenBucket(string, time.Time, float64, float64) (bool, error) {
-	return false, errStore
+func (errorStore) SlidingWindow(context.Context, string, time.Time, time.Duration, int64, int64) (store.Result, error) {
+	return store.Result{}, errStore
 }
-func (errorStore) LeakyBucket(string, time.Time, int64, float64) (bool, error) {
-	return false, errStore
+func (errorStore) TokenBucket(context.Context, string, time.Time, int64, float64, float64) (store.Result, error) {
+	return store.Result{}, errStore
+}
+func (errorStore) LeakyBucket(context.Context, string, time.Time, int64, float64, float64) (store.Result, error) {
+	return store.Result{}, errStore
 }
 
 var _ store.Store = errorStore{}
 
-// expectAllow calls Allow and fails the test if the result is not want.
-func expectAllow(t *testing.T, limiter RateLimiter, key string, want bool) {
+// expectAllowN calls AllowN and fails the test if the result is not want.
+func expectAllowN(t *testing.T, limiter Limiter, key string, n int, want Result) {
 	t.Helper()
-	got, err := limiter.Allow(key)
+	got, err := limiter.AllowN(context.Background(), key, n)
 	if err != nil {
-		t.Fatalf("Allow(%q) returned error: %v", key, err)
+		t.Fatalf("AllowN(%q, %d) returned error: %v", key, n, err)
 	}
 	if got != want {
-		t.Errorf("Allow(%q) = %v, want %v", key, got, want)
+		t.Errorf("AllowN(%q, %d):\n got %+v\nwant %+v", key, n, got, want)
 	}
 }
 
-// expectAllowN calls Allow n times and fails the test if any result is not want.
-func expectAllowN(t *testing.T, limiter RateLimiter, key string, n int, want bool) {
+// expectAllowed calls Allow count times and fails the test if any Allowed value is not want.
+func expectAllowed(t *testing.T, limiter Limiter, key string, count int, want bool) {
 	t.Helper()
-	for i := 0; i < n; i++ {
-		expectAllow(t, limiter, key, want)
-	}
-}
-
-// expectStoreError checks that Allow surfaces a store error and denies the request.
-func expectStoreError(t *testing.T, limiter RateLimiter) {
-	t.Helper()
-	allowed, err := limiter.Allow("key")
-	if !errors.Is(err, errStore) {
-		t.Errorf("Allow error = %v, want %v", err, errStore)
-	}
-	if allowed {
-		t.Error("Allow should deny the request when the store fails")
+	for i := 0; i < count; i++ {
+		got, err := limiter.Allow(context.Background(), key)
+		if err != nil {
+			t.Fatalf("Allow(%q) returned error: %v", key, err)
+		}
+		if got.Allowed != want {
+			t.Errorf("Allow(%q) call %d: Allowed = %v, want %v", key, i+1, got.Allowed, want)
+		}
 	}
 }
 
 // countAllowed calls Allow from many goroutines at once and returns how many were allowed.
-func countAllowed(t *testing.T, limiter RateLimiter, key string, goroutines int) int {
+func countAllowed(t *testing.T, limiter Limiter, key string, goroutines int) int64 {
 	t.Helper()
-	var mu sync.Mutex
+	var allowed atomic.Int64
 	var wg sync.WaitGroup
-	allowed := 0
 	for range goroutines {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			ok, err := limiter.Allow(key)
+			r, err := limiter.Allow(context.Background(), key)
 			if err != nil {
 				t.Errorf("Allow returned error: %v", err)
 				return
 			}
-			if ok {
-				mu.Lock()
-				allowed++
-				mu.Unlock()
+			if r.Allowed {
+				allowed.Add(1)
 			}
 		}()
 	}
 	wg.Wait()
-	return allowed
+	return allowed.Load()
+}
+
+// allLimiters returns one limiter of each type on the store, each with a limit of size.
+func allLimiters(t *testing.T, s store.Store, size int, opts ...Option) map[string]Limiter {
+	t.Helper()
+	fw, err1 := NewFixedWindow(s, size, time.Minute, opts...)
+	sw, err2 := NewSlidingWindow(s, size, time.Minute, opts...)
+	tb, err3 := NewTokenBucket(s, size, 0.001, opts...)
+	lb, err4 := NewLeakyBucket(s, size, 0.001, opts...)
+	cc, err5 := NewConcurrency(s, size, opts...)
+	if err := errors.Join(err1, err2, err3, err4, err5); err != nil {
+		t.Fatalf("making limiters failed: %v", err)
+	}
+	return map[string]Limiter{"FixedWindow": fw, "SlidingWindow": sw, "TokenBucket": tb, "LeakyBucket": lb, "Concurrency": cc}
 }

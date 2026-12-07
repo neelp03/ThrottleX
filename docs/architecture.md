@@ -6,12 +6,12 @@ This page tells how ThrottleX works. Read it if you want to write a new store or
 
 ThrottleX has two packages:
 
-- **`ratelimiter`** contains the limiters. A limiter does a check on the key. Then it gets the time and calls one store operation.
-- **`store`** contains the stores. A store keeps the data and does the calculation of each algorithm.
+- **`ratelimiter`** contains the limiters. A limiter does a check on the key and on `n`. Then it gets the time and calls one store operation.
+- **`store`** contains the stores. A store keeps the data and does the calculation of each algorithm. It also calculates the values of the result.
 
 ```mermaid
 flowchart LR
-    App[Your application] -->|"Allow(key)"| Limiter
+    App[Your application] -->|"Allow(ctx, key)"| Limiter
     Limiter -->|One atomic operation| Store
     Store --> Memory[(Memory store)]
     Store --> Redis[(Redis store)]
@@ -25,15 +25,15 @@ sequenceDiagram
     participant L as Limiter
     participant S as Store
 
-    A->>L: Allow(key)
-    L->>L: Do a check on the key
-    alt The key is not valid
-        L-->>A: false, error
-    else The key is valid
-        L->>S: Operation(prefix + key, time, settings)
+    A->>L: AllowN(ctx, key, n)
+    L->>L: Do a check on the key and on n
+    alt The key or n is not valid
+        L-->>A: ErrInvalidKey or ErrInvalidN
+    else The key and n are valid
+        L->>S: Operation(ctx, prefix + key, time, n, settings)
         S->>S: Read, calculate and write in one atomic step
-        S-->>L: true or false
-        L-->>A: true or false
+        S-->>L: Allowed, Remaining, RetryAfter, ResetAfter
+        L-->>A: Result
     end
 ```
 
@@ -50,7 +50,7 @@ The `Store` interface has one method for each algorithm:
 
 | Method | Limiter |
 |---|---|
-| `Increment` | Fixed window, concurrency |
+| `Counter` | Fixed window, concurrency |
 | `SlidingWindow` | Sliding window |
 | `TokenBucket` | Token bucket |
 | `LeakyBucket` | Leaky bucket |
@@ -61,11 +61,15 @@ Each limiter adds a prefix to the key. Thus, different limiter types can use the
 
 | Limiter | Key in the store |
 |---|---|
-| Fixed window | `throttlex:fw:<key>:<window number>` |
-| Sliding window | `throttlex:sw:<key>` |
-| Token bucket | `throttlex:tb:<key>` |
-| Leaky bucket | `throttlex:lb:<key>` |
-| Concurrency | `throttlex:cc:<key>` |
+| Fixed window | `<prefix>:fw:<key>:<window number>` |
+| Sliding window | `<prefix>:sw:<key>` |
+| Token bucket | `<prefix>:tb:<key>` |
+| Leaky bucket | `<prefix>:lb:<key>` |
+| Concurrency | `<prefix>:cc:<key>` |
+
+The default prefix is `throttlex`. To change it, use the option `WithPrefix`.
+
+Each Redis script uses only one key. Thus, the scripts also work with Redis Cluster.
 
 ## Data in Redis
 
@@ -87,7 +91,7 @@ The data of each key expires when it is not necessary:
 - A sliding window expires one window length after the last permitted request.
 - A token bucket expires when it is full again, plus one second.
 - A leaky bucket expires when it is empty again, plus one second.
-- A concurrency counter expires 24 hours after the first slot is used.
+- A concurrency counter expires 24 hours after its last change.
 
 Redis removes expired keys. The memory store removes expired keys during normal operations. One time each minute, it removes all expired keys. It does not start goroutines.
 
@@ -104,6 +108,7 @@ If the clock of one computer is behind the other clocks, the stores do not move 
 To keep the data in a different database, write a type that implements `store.Store`.
 
 1. Implement each method as one atomic operation.
-2. Make sure that `Increment` does not set a value less than zero.
-3. Use the expiration times in the [Expiration](#expiration) section.
-4. If you add the store to this repository, add it to the `testStores` function in `store/store_test.go`. Then the tests check that your store gives the same results as the other stores.
+2. Make sure that `Counter` does not set a value less than zero, and does not change the value when it rejects a request.
+3. Calculate the `Result` values. Use the functions in `store/store.go` as a reference.
+4. Use the expiration times in the [Expiration](#expiration) section.
+5. If you add the store to this repository, add it to the `testStores` function in `store/store_test.go`. Then the tests check that your store gives the same results as the other stores.

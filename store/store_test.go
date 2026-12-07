@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -22,95 +23,72 @@ func testStores(t *testing.T, fn func(t *testing.T, newStore storeFactory)) {
 	})
 }
 
-func TestStore_Increment(t *testing.T) {
+// uniqueKey returns a key unique to the running test, so tests sharing a
+// Redis server don't see each other's state.
+func uniqueKey(t *testing.T) string {
+	return "throttlex-test:" + t.Name() + ":" + time.Now().Format(time.RFC3339Nano)
+}
+
+// expectResult fails the test if got does not equal want.
+func expectResult(t *testing.T, label string, got, want Result) {
+	t.Helper()
+	if got != want {
+		t.Errorf("%s:\n got %+v\nwant %+v", label, got, want)
+	}
+}
+
+func TestStore_Counter(t *testing.T) {
 	testStores(t, func(t *testing.T, newStore storeFactory) {
 		s := newStore()
+		ctx := context.Background()
 		key := uniqueKey(t)
 
-		for want := int64(1); want <= 3; want++ {
-			got, err := s.Increment(key, 1, time.Minute)
+		check := func(delta int64, wantAllowed bool, wantValue int64) {
+			t.Helper()
+			allowed, value, err := s.Counter(ctx, key, delta, 5, time.Minute)
 			if err != nil {
-				t.Fatalf("Increment failed: %v", err)
+				t.Fatalf("Counter failed: %v", err)
 			}
-			if got != want {
-				t.Errorf("Increment = %d, want %d", got, want)
+			if allowed != wantAllowed || value != wantValue {
+				t.Errorf("Counter(%d) = %v, %d; want %v, %d", delta, allowed, value, wantAllowed, wantValue)
 			}
 		}
 
-		got, err := s.GetCounter(key)
-		if err != nil {
-			t.Fatalf("GetCounter failed: %v", err)
-		}
-		if got != 3 {
-			t.Errorf("GetCounter = %d, want 3", got)
-		}
+		check(0, true, 0)
+		check(3, true, 3)
+		check(2, true, 5)
+		// Above the limit: no change
+		check(1, false, 5)
+		check(-2, true, 3)
+		check(3, false, 3)
+		check(2, true, 5)
+		// The value cannot go below zero
+		check(-10, true, 0)
+		check(-1, true, 0)
 	})
 }
 
-func TestStore_IncrementNeverNegative(t *testing.T) {
+func TestStore_CounterExpiration(t *testing.T) {
 	testStores(t, func(t *testing.T, newStore storeFactory) {
 		s := newStore()
+		ctx := context.Background()
 		key := uniqueKey(t)
 
-		// A new key
-		got, err := s.Increment(key, -1, time.Minute)
-		if err != nil {
-			t.Fatalf("Increment failed: %v", err)
+		// Before a fix, Redis truncated sub-second TTLs to EXPIRE 0, deleting the key immediately
+		if _, _, err := s.Counter(ctx, key, 1, 10, 200*time.Millisecond); err != nil {
+			t.Fatalf("Counter failed: %v", err)
 		}
-		if got != 0 {
-			t.Errorf("Increment(-1) on new key = %d, want 0", got)
-		}
-
-		// An existing key
-		if _, err := s.Increment(key, 1, time.Minute); err != nil {
-			t.Fatalf("Increment failed: %v", err)
-		}
-		got, err = s.Increment(key, -5, time.Minute)
-		if err != nil {
-			t.Fatalf("Increment failed: %v", err)
-		}
-		if got != 0 {
-			t.Errorf("Increment(-5) from 1 = %d, want 0", got)
-		}
-	})
-}
-
-func TestStore_IncrementSubSecondExpiration(t *testing.T) {
-	testStores(t, func(t *testing.T, newStore storeFactory) {
-		s := newStore()
-		key := uniqueKey(t)
-
-		// Before the fix, Redis truncated this to EXPIRE 0, deleting the key immediately
-		if _, err := s.Increment(key, 1, 200*time.Millisecond); err != nil {
-			t.Fatalf("Increment failed: %v", err)
-		}
-		got, err := s.Increment(key, 1, 200*time.Millisecond)
-		if err != nil {
-			t.Fatalf("Increment failed: %v", err)
-		}
-		if got != 2 {
-			t.Errorf("Increment = %d, want 2", got)
+		if _, value, _ := s.Counter(ctx, key, 0, 10, 200*time.Millisecond); value != 1 {
+			t.Errorf("value before expiration = %d, want 1", value)
 		}
 
 		time.Sleep(300 * time.Millisecond)
-		got, err = s.GetCounter(key)
+		_, value, err := s.Counter(ctx, key, 0, 10, time.Minute)
 		if err != nil {
-			t.Fatalf("GetCounter failed: %v", err)
+			t.Fatalf("Counter failed: %v", err)
 		}
-		if got != 0 {
-			t.Errorf("GetCounter after expiration = %d, want 0", got)
-		}
-	})
-}
-
-func TestStore_GetCounterMissingKey(t *testing.T) {
-	testStores(t, func(t *testing.T, newStore storeFactory) {
-		got, err := newStore().GetCounter(uniqueKey(t))
-		if err != nil {
-			t.Fatalf("GetCounter failed: %v", err)
-		}
-		if got != 0 {
-			t.Errorf("GetCounter = %d, want 0", got)
+		if value != 0 {
+			t.Errorf("value after expiration = %d, want 0", value)
 		}
 	})
 }
@@ -118,30 +96,31 @@ func TestStore_GetCounterMissingKey(t *testing.T) {
 func TestStore_SlidingWindow(t *testing.T) {
 	testStores(t, func(t *testing.T, newStore storeFactory) {
 		s := newStore()
+		ctx := context.Background()
 		key := uniqueKey(t)
 		window := time.Minute
-		t0 := time.Now()
+		t0 := time.Now().Truncate(time.Microsecond)
 
-		check := func(now time.Time, want bool) {
+		check := func(at time.Duration, n int64, want Result) {
 			t.Helper()
-			got, err := s.SlidingWindow(key, now, window, 3)
+			got, err := s.SlidingWindow(ctx, key, t0.Add(at), window, n, 3)
 			if err != nil {
 				t.Fatalf("SlidingWindow failed: %v", err)
 			}
-			if got != want {
-				t.Errorf("SlidingWindow at +%v = %v, want %v", now.Sub(t0), got, want)
-			}
+			expectResult(t, "at +"+at.String(), got, want)
 		}
 
-		check(t0, true)
-		check(t0.Add(10*time.Second), true)
-		check(t0.Add(20*time.Second), true)
-		check(t0.Add(30*time.Second), false)
+		check(0, 1, Result{Allowed: true, Remaining: 2, ResetAfter: window})
+		check(10*time.Second, 1, Result{Allowed: true, Remaining: 1, ResetAfter: window})
+		check(20*time.Second, 1, Result{Allowed: true, Remaining: 0, ResetAfter: window})
+		// Full: the oldest entry leaves the window at +60s
+		check(30*time.Second, 1, Result{Remaining: 0, RetryAfter: 30 * time.Second, ResetAfter: 50 * time.Second})
+		// For 2 units, the two oldest entries must leave, at +70s
+		check(30*time.Second, 2, Result{Remaining: 0, RetryAfter: 40 * time.Second, ResetAfter: 50 * time.Second})
 		// Exactly one window after the first request, it has left the window
-		check(t0.Add(window), true)
-		check(t0.Add(window+time.Second), false)
-		// The second request has left the window
-		check(t0.Add(window+10*time.Second), true)
+		check(window, 1, Result{Allowed: true, Remaining: 0, ResetAfter: window})
+		// At +80s the entries from +10s and +20s have left
+		check(80*time.Second, 2, Result{Allowed: true, Remaining: 0, ResetAfter: window})
 	})
 }
 
@@ -149,16 +128,17 @@ func TestStore_SlidingWindowSameInstant(t *testing.T) {
 	testStores(t, func(t *testing.T, newStore storeFactory) {
 		// Two instances recording at the same instant must both be counted
 		a, b := newStore(), newStore()
+		ctx := context.Background()
 		key := uniqueKey(t)
 		now := time.Now()
 
 		for i, s := range []Store{a, b, a, b} {
-			got, err := s.SlidingWindow(key, now, time.Minute, 3)
+			got, err := s.SlidingWindow(ctx, key, now, time.Minute, 1, 3)
 			if err != nil {
 				t.Fatalf("SlidingWindow failed: %v", err)
 			}
-			if want := i < 3; got != want {
-				t.Errorf("request %d: SlidingWindow = %v, want %v", i+1, got, want)
+			if want := i < 3; got.Allowed != want {
+				t.Errorf("request %d: Allowed = %v, want %v", i+1, got.Allowed, want)
 			}
 		}
 	})
@@ -167,61 +147,55 @@ func TestStore_SlidingWindowSameInstant(t *testing.T) {
 func TestStore_TokenBucket(t *testing.T) {
 	testStores(t, func(t *testing.T, newStore storeFactory) {
 		s := newStore()
+		ctx := context.Background()
 		key := uniqueKey(t)
-		t0 := time.Now()
+		t0 := time.Now().Truncate(time.Microsecond)
 
-		check := func(now time.Time, want bool) {
+		check := func(at time.Duration, n int64, want Result) {
 			t.Helper()
-			got, err := s.TokenBucket(key, now, 3, 10)
+			got, err := s.TokenBucket(ctx, key, t0.Add(at), n, 4, 10)
 			if err != nil {
 				t.Fatalf("TokenBucket failed: %v", err)
 			}
-			if got != want {
-				t.Errorf("TokenBucket at +%v = %v, want %v", now.Sub(t0), got, want)
-			}
+			expectResult(t, "at +"+at.String(), got, want)
 		}
 
-		// Burst up to capacity
-		check(t0, true)
-		check(t0, true)
-		check(t0, true)
-		check(t0, false)
-		// 10 tokens/s refills one token every 100ms
-		check(t0.Add(50*time.Millisecond), false)
-		check(t0.Add(100*time.Millisecond), true)
-		check(t0.Add(100*time.Millisecond), false)
+		// Capacity 4, 10 tokens/s: one token every 100ms
+		check(0, 1, Result{Allowed: true, Remaining: 3, ResetAfter: 100 * time.Millisecond})
+		check(0, 3, Result{Allowed: true, Remaining: 0, ResetAfter: 400 * time.Millisecond})
+		check(0, 1, Result{Remaining: 0, RetryAfter: 100 * time.Millisecond, ResetAfter: 400 * time.Millisecond})
+		check(0, 2, Result{Remaining: 0, RetryAfter: 200 * time.Millisecond, ResetAfter: 400 * time.Millisecond})
+		check(50*time.Millisecond, 1, Result{Remaining: 0, RetryAfter: 50 * time.Millisecond, ResetAfter: 350 * time.Millisecond})
+		check(200*time.Millisecond, 2, Result{Allowed: true, Remaining: 0, ResetAfter: 400 * time.Millisecond})
 		// A long idle period refills only up to capacity
-		later := t0.Add(time.Hour)
-		check(later, true)
-		check(later, true)
-		check(later, true)
-		check(later, false)
+		check(time.Hour, 4, Result{Allowed: true, Remaining: 0, ResetAfter: 400 * time.Millisecond})
 	})
 }
 
 func TestStore_TokenBucketClockSkew(t *testing.T) {
 	testStores(t, func(t *testing.T, newStore storeFactory) {
 		s := newStore()
+		ctx := context.Background()
 		key := uniqueKey(t)
 		t0 := time.Now()
 
-		if _, err := s.TokenBucket(key, t0, 1, 1); err != nil {
+		if _, err := s.TokenBucket(ctx, key, t0, 1, 1, 1); err != nil {
 			t.Fatalf("TokenBucket failed: %v", err)
 		}
 		// A caller whose clock is behind must not refill the bucket
-		got, err := s.TokenBucket(key, t0.Add(-time.Hour), 1, 1)
+		got, err := s.TokenBucket(ctx, key, t0.Add(-time.Hour), 1, 1, 1)
 		if err != nil {
 			t.Fatalf("TokenBucket failed: %v", err)
 		}
-		if got {
+		if got.Allowed {
 			t.Error("TokenBucket with an earlier time should not refill the bucket")
 		}
 		// Nor push its last update time backwards
-		got, err = s.TokenBucket(key, t0.Add(500*time.Millisecond), 1, 1)
+		got, err = s.TokenBucket(ctx, key, t0.Add(500*time.Millisecond), 1, 1, 1)
 		if err != nil {
 			t.Fatalf("TokenBucket failed: %v", err)
 		}
-		if got {
+		if got.Allowed {
 			t.Error("TokenBucket refilled from a time earlier than the last update")
 		}
 	})
@@ -230,32 +204,51 @@ func TestStore_TokenBucketClockSkew(t *testing.T) {
 func TestStore_LeakyBucket(t *testing.T) {
 	testStores(t, func(t *testing.T, newStore storeFactory) {
 		s := newStore()
+		ctx := context.Background()
 		key := uniqueKey(t)
-		t0 := time.Now()
+		t0 := time.Now().Truncate(time.Microsecond)
 
-		check := func(now time.Time, want bool) {
+		check := func(at time.Duration, n int64, want Result) {
 			t.Helper()
-			got, err := s.LeakyBucket(key, now, 2, 10)
+			got, err := s.LeakyBucket(ctx, key, t0.Add(at), n, 3, 10)
 			if err != nil {
 				t.Fatalf("LeakyBucket failed: %v", err)
 			}
-			if got != want {
-				t.Errorf("LeakyBucket at +%v = %v, want %v", now.Sub(t0), got, want)
-			}
+			expectResult(t, "at +"+at.String(), got, want)
 		}
 
-		check(t0, true)
-		check(t0, true)
-		check(t0, false)
-		// 10 requests/s leak one request every 100ms. Before the fix, leak
-		// rates above 1/s never advanced the leak time, so the bucket never
-		// filled up again.
-		at := t0.Add(150 * time.Millisecond)
-		check(at, true)
-		check(at, false)
-		check(at, false)
-		check(t0.Add(250*time.Millisecond), true)
-		check(t0.Add(250*time.Millisecond), false)
+		// Capacity 3, 10 units/s leak: one unit every 100ms. Before a fix,
+		// leak rates above 1/s never advanced the leak time, so the bucket
+		// never filled up again.
+		check(0, 2, Result{Allowed: true, Remaining: 1, ResetAfter: 200 * time.Millisecond})
+		check(0, 1, Result{Allowed: true, Remaining: 0, ResetAfter: 300 * time.Millisecond})
+		check(0, 1, Result{Remaining: 0, RetryAfter: 100 * time.Millisecond, ResetAfter: 300 * time.Millisecond})
+		check(0, 3, Result{Remaining: 0, RetryAfter: 300 * time.Millisecond, ResetAfter: 300 * time.Millisecond})
+		check(150*time.Millisecond, 1, Result{Allowed: true, Remaining: 0, ResetAfter: 250 * time.Millisecond})
+		check(150*time.Millisecond, 1, Result{Remaining: 0, RetryAfter: 50 * time.Millisecond, ResetAfter: 250 * time.Millisecond})
+	})
+}
+
+func TestStore_ContextCanceled(t *testing.T) {
+	testStores(t, func(t *testing.T, newStore storeFactory) {
+		s := newStore()
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		key := uniqueKey(t)
+		now := time.Now()
+
+		if _, _, err := s.Counter(ctx, key, 1, 1, time.Minute); err == nil {
+			t.Error("Counter: expected an error from a canceled context")
+		}
+		if _, err := s.SlidingWindow(ctx, key, now, time.Minute, 1, 1); err == nil {
+			t.Error("SlidingWindow: expected an error from a canceled context")
+		}
+		if _, err := s.TokenBucket(ctx, key, now, 1, 1, 1); err == nil {
+			t.Error("TokenBucket: expected an error from a canceled context")
+		}
+		if _, err := s.LeakyBucket(ctx, key, now, 1, 1, 1); err == nil {
+			t.Error("LeakyBucket: expected an error from a canceled context")
+		}
 	})
 }
 
@@ -267,14 +260,21 @@ func TestStore_Atomicity(t *testing.T) {
 	)
 
 	ops := map[string]func(s Store, key string, now time.Time) (bool, error){
+		"Counter": func(s Store, key string, now time.Time) (bool, error) {
+			allowed, _, err := s.Counter(context.Background(), key, 1, capacity, time.Minute)
+			return allowed, err
+		},
 		"SlidingWindow": func(s Store, key string, now time.Time) (bool, error) {
-			return s.SlidingWindow(key, now, time.Minute, capacity)
+			r, err := s.SlidingWindow(context.Background(), key, now, time.Minute, 1, capacity)
+			return r.Allowed, err
 		},
 		"TokenBucket": func(s Store, key string, now time.Time) (bool, error) {
-			return s.TokenBucket(key, now, capacity, 0.001)
+			r, err := s.TokenBucket(context.Background(), key, now, 1, capacity, 0.001)
+			return r.Allowed, err
 		},
 		"LeakyBucket": func(s Store, key string, now time.Time) (bool, error) {
-			return s.LeakyBucket(key, now, capacity, 0.001)
+			r, err := s.LeakyBucket(context.Background(), key, now, 1, capacity, 0.001)
+			return r.Allowed, err
 		},
 	}
 
@@ -311,8 +311,20 @@ func TestStore_Atomicity(t *testing.T) {
 	}
 }
 
-// uniqueKey returns a key unique to the running test, so tests sharing a
-// Redis server don't see each other's state.
-func uniqueKey(t *testing.T) string {
-	return "throttlex-test:" + t.Name() + ":" + time.Now().Format(time.RFC3339Nano)
+func TestSeconds(t *testing.T) {
+	tests := []struct {
+		in   float64
+		want time.Duration
+	}{
+		{-1, 0},
+		{0, 0},
+		{0.5, 500 * time.Millisecond},
+		{1e-9, time.Microsecond}, // Rounds up, so a waiter never wakes too early
+		{0.1 + 0.2, 300 * time.Millisecond},
+	}
+	for _, tt := range tests {
+		if got := seconds(tt.in); got != tt.want {
+			t.Errorf("seconds(%v) = %v, want %v", tt.in, got, tt.want)
+		}
+	}
 }

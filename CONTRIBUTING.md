@@ -96,7 +96,7 @@ Miniredis does not run the Lua scripts exactly as Redis does. Before you change 
 - Run `golangci-lint run ./...`. Make sure that it shows no issues.
 - Write a doc comment for each exported type, function and method.
 - Add a test for each bug that you fix. The test must fail without your fix.
-- Do not use `time.Sleep` in the tests of the `ratelimiter` package. Use the fake clock in `ratelimiter/helpers_test.go`.
+- Do not use `time.Sleep` in the tests of the `ratelimiter` package. Use the fake clock and the `withClock` option in `ratelimiter/helpers_test.go`. Only the tests of `Wait` can use real time.
 - Each store operation must be atomic. Read [Architecture](docs/architecture.md) for more information.
 
 ---

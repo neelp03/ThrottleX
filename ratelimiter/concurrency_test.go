@@ -1,50 +1,86 @@
 package ratelimiter
 
 import (
+	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/neelp03/throttlex/store"
+	"github.com/neelp03/throttlex/v2/store"
 )
 
-func newTestConcurrency(t *testing.T, s store.Store, maxConcurrent int64) *ConcurrencyLimiter {
+func newTestConcurrency(t *testing.T, s store.Store, limit int) *Concurrency {
 	t.Helper()
-	limiter, err := NewConcurrencyLimiter(s, maxConcurrent)
+	limiter, err := NewConcurrency(s, limit)
 	if err != nil {
-		t.Fatalf("NewConcurrencyLimiter failed: %v", err)
+		t.Fatalf("NewConcurrency failed: %v", err)
 	}
 	return limiter
 }
 
-func TestConcurrencyLimiter_AcquireRelease(t *testing.T) {
-	limiter := newTestConcurrency(t, store.NewMemoryStore(), 2)
+func TestConcurrency_AllowRelease(t *testing.T) {
+	limiter := newTestConcurrency(t, store.NewMemoryStore(), 3)
+	ctx := context.Background()
 
-	expectAllowN(t, limiter, "user1", 2, true)
-	expectAllow(t, limiter, "user1", false)
+	expectAllowN(t, limiter, "user1", 2, Result{Allowed: true, Limit: 3, Remaining: 1})
+	expectAllowN(t, limiter, "user1", 2, Result{Limit: 3, Remaining: 1})
+	expectAllowN(t, limiter, "user1", 1, Result{Allowed: true, Limit: 3, Remaining: 0})
 
-	if err := limiter.Release("user1"); err != nil {
+	if err := limiter.ReleaseN(ctx, "user1", 2); err != nil {
+		t.Fatalf("ReleaseN failed: %v", err)
+	}
+	expectAllowN(t, limiter, "user1", 1, Result{Allowed: true, Limit: 3, Remaining: 1})
+	if err := limiter.Release(ctx, "user1"); err != nil {
 		t.Fatalf("Release failed: %v", err)
 	}
-	expectAllow(t, limiter, "user1", true)
-	expectAllow(t, limiter, "user1", false)
+	expectAllowN(t, limiter, "user1", 2, Result{Allowed: true, Limit: 3, Remaining: 0})
 }
 
-func TestConcurrencyLimiter_ExtraReleaseDoesNotAddSlots(t *testing.T) {
+func TestConcurrency_ReleaseWithCanceledContext(t *testing.T) {
+	limiter := newTestConcurrency(t, store.NewMemoryStore(), 1)
+	ctx, cancel := context.WithCancel(context.Background())
+
+	expectAllowed(t, limiter, "user1", 1, true)
+	// The client cancels the request before it is complete
+	cancel()
+	if err := limiter.Release(ctx, "user1"); err != nil {
+		t.Fatalf("Release with a canceled context failed: %v", err)
+	}
+	expectAllowed(t, limiter, "user1", 1, true)
+}
+
+func TestConcurrency_ExtraReleaseDoesNotAddSlots(t *testing.T) {
 	limiter := newTestConcurrency(t, store.NewMemoryStore(), 1)
 
 	for range 3 {
-		if err := limiter.Release("user1"); err != nil {
+		if err := limiter.Release(context.Background(), "user1"); err != nil {
 			t.Fatalf("Release failed: %v", err)
 		}
 	}
-	expectAllow(t, limiter, "user1", true)
-	expectAllow(t, limiter, "user1", false)
+	expectAllowed(t, limiter, "user1", 1, true)
+	expectAllowed(t, limiter, "user1", 1, false)
 }
 
-func TestConcurrencyLimiter_MaxConcurrent(t *testing.T) {
+func TestConcurrency_ReleaseInvalidInput(t *testing.T) {
+	limiter := newTestConcurrency(t, store.NewMemoryStore(), 2)
+	ctx := context.Background()
+
+	if err := limiter.Release(ctx, ""); !errors.Is(err, ErrInvalidKey) {
+		t.Errorf("Release(\"\") error = %v, want ErrInvalidKey", err)
+	}
+	if err := limiter.ReleaseN(ctx, "user1", 3); !errors.Is(err, ErrInvalidN) {
+		t.Errorf("ReleaseN(n=3) error = %v, want ErrInvalidN", err)
+	}
+	if err := newTestConcurrency(t, errorStore{}, 1).Release(ctx, "user1"); !errors.Is(err, errStore) {
+		t.Errorf("Release error = %v, want the store error", err)
+	}
+}
+
+func TestConcurrency_MaxInProgress(t *testing.T) {
 	limiter := newTestConcurrency(t, store.NewMemoryStore(), 5)
+	ctx := context.Background()
 
 	var active, maxActive atomic.Int64
 	var wg sync.WaitGroup
@@ -52,12 +88,12 @@ func TestConcurrencyLimiter_MaxConcurrent(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			allowed, err := limiter.Allow("user1")
+			r, err := limiter.Allow(ctx, "user1")
 			if err != nil {
 				t.Errorf("Allow failed: %v", err)
 				return
 			}
-			if !allowed {
+			if !r.Allowed {
 				return
 			}
 			n := active.Add(1)
@@ -69,7 +105,7 @@ func TestConcurrencyLimiter_MaxConcurrent(t *testing.T) {
 			}
 			time.Sleep(10 * time.Millisecond)
 			active.Add(-1)
-			if err := limiter.Release("user1"); err != nil {
+			if err := limiter.Release(ctx, "user1"); err != nil {
 				t.Errorf("Release failed: %v", err)
 			}
 		}()
@@ -77,35 +113,14 @@ func TestConcurrencyLimiter_MaxConcurrent(t *testing.T) {
 	wg.Wait()
 
 	if got := maxActive.Load(); got > 5 || got == 0 {
-		t.Errorf("max concurrent requests = %d, want between 1 and 5", got)
+		t.Errorf("max requests in progress = %d, want between 1 and 5", got)
 	}
 }
 
-func TestConcurrencyLimiter_SharedStoreHandle(t *testing.T) {
-	// Two limiters on one store share slots, like two app instances on one Redis
-	s := store.NewMemoryStore()
-	a := newTestConcurrency(t, s, 2)
-	b := newTestConcurrency(t, s, 2)
+func TestConcurrency_Concurrent(t *testing.T) {
+	limiter := newTestConcurrency(t, store.NewMemoryStore(), 50)
 
-	expectAllow(t, a, "user1", true)
-	expectAllow(t, b, "user1", true)
-	expectAllow(t, a, "user1", false)
-	expectAllow(t, b, "user1", false)
-}
-
-func TestNewConcurrencyLimiter_InvalidParameters(t *testing.T) {
-	if _, err := NewConcurrencyLimiter(store.NewMemoryStore(), 0); err == nil {
-		t.Error("expected error for maxConcurrent <= 0")
-	}
-	if _, err := NewConcurrencyLimiter(nil, 1); err == nil {
-		t.Error("expected error for nil store")
-	}
-}
-
-func TestConcurrencyLimiter_StoreError(t *testing.T) {
-	limiter, _ := NewConcurrencyLimiter(errorStore{}, 1)
-	expectStoreError(t, limiter)
-	if err := limiter.Release("key"); err == nil {
-		t.Error("Release should return the store error")
+	if got := countAllowed(t, limiter, "user1", 200); got != 50 {
+		t.Errorf("allowed %d concurrent requests, want 50", got)
 	}
 }

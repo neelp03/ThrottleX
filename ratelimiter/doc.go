@@ -2,16 +2,20 @@
 //
 // A rate limiter controls how many requests a client can make. Each client
 // has a key, for example a user ID, an API key or an IP address. Call Allow
-// with the key for each request. If Allow returns true, do the request.
-// If Allow returns false, reject the request.
+// with the key for each request. If Result.Allowed is true, do the request.
+// If not, reject the request. The Result also tells how many units remain
+// and when to try again.
 //
 // This package has five limiters:
 //
-//   - [FixedWindowLimiter] counts requests in fixed time windows.
-//   - [SlidingWindowLimiter] counts requests in a window that moves with time.
-//   - [TokenBucketLimiter] permits bursts and controls the average rate.
-//   - [LeakyBucketLimiter] keeps requests at a steady rate.
-//   - [ConcurrencyLimiter] limits the number of requests in progress at the same time.
+//   - [FixedWindow] counts requests in fixed time windows.
+//   - [SlidingWindow] counts requests in a window that moves with time.
+//   - [TokenBucket] permits bursts and controls the average rate.
+//   - [LeakyBucket] keeps requests at a steady rate.
+//   - [Concurrency] limits the number of requests in progress at the same time.
+//
+// All limiters implement [Limiter]. Use [Wait] to block until a limiter
+// permits a request. Use [New] to make a limiter from a [Config].
 //
 // Each limiter keeps its data in a [store.Store]. Use [store.MemoryStore] for
 // one process. Use [store.RedisStore] when many processes must share the same limits.

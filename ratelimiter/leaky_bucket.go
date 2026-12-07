@@ -1,58 +1,60 @@
 package ratelimiter
 
 import (
+	"context"
 	"errors"
-	"time"
 
-	"github.com/neelp03/throttlex/store"
+	"github.com/neelp03/throttlex/v2/store"
 )
 
-// LeakyBucketLimiter gives each key a bucket. Each request adds one unit to
-// the bucket. Units leak out of the bucket at a constant rate. If the bucket
-// is full, the limiter rejects the request.
+// LeakyBucket gives each key a bucket. Each unit of a request goes into the
+// bucket. Units leak out of the bucket at a constant rate. If the bucket does
+// not have space, the limiter rejects the request.
 //
 // This limiter keeps the average rate at the leak rate. It permits a burst
-// only up to the capacity of the bucket.
-type LeakyBucketLimiter struct {
-	store    store.Store // Storage backend to keep track of leaky bucket states
-	capacity int         // Maximum capacity of the bucket
-	leakRate float64     // Leak rate per second
-	now      clock
+// only up to the capacity of the bucket. A new bucket is empty.
+type LeakyBucket struct {
+	base
+	capacity int64
+	rate     float64
 }
 
-// NewLeakyBucketLimiter makes a LeakyBucketLimiter. The capacity is the
-// maximum number of requests in a bucket. The leakRate is the number of
-// requests that leak out each second. The leak rate can be less than one.
-func NewLeakyBucketLimiter(store store.Store, capacity int, leakRate float64) (*LeakyBucketLimiter, error) {
+// NewLeakyBucket makes a LeakyBucket limiter. The capacity is the maximum
+// number of units in a bucket. The rate is the number of units that leak out
+// each second. The rate can be less than one.
+func NewLeakyBucket(s store.Store, capacity int, rate float64, opts ...Option) (*LeakyBucket, error) {
 	if capacity <= 0 {
-		return nil, errors.New("capacity must be greater than zero")
+		return nil, errors.New("ratelimiter: capacity must be greater than zero")
 	}
-	if leakRate <= 0 {
-		return nil, errors.New("leakRate must be greater than zero")
+	if rate <= 0 {
+		return nil, errors.New("ratelimiter: rate must be greater than zero")
 	}
-	if store == nil {
-		return nil, errors.New("store cannot be nil")
+	b, err := newBase(s, "lb", opts)
+	if err != nil {
+		return nil, err
 	}
-
-	return &LeakyBucketLimiter{
-		store:    store,
-		capacity: capacity,
-		leakRate: leakRate,
-		now:      time.Now,
-	}, nil
+	return &LeakyBucket{base: b, capacity: int64(capacity), rate: rate}, nil
 }
 
-// Allow records a request for the key. If the bucket has space, Allow adds
-// the request and returns true. If the bucket is full, Allow returns false.
-func (l *LeakyBucketLimiter) Allow(key string) (bool, error) {
-	// Input validation
-	if err := validateKey(key); err != nil {
-		return false, err
-	}
-	return l.store.LeakyBucket(leakyBucketPrefix+key, l.now(), int64(l.capacity), l.leakRate)
+// Allow records one request for the key.
+func (l *LeakyBucket) Allow(ctx context.Context, key string) (Result, error) {
+	return l.AllowN(ctx, key, 1)
 }
 
-// StopCleanup does nothing. It is only for compatibility with earlier versions.
-//
-// Deprecated: The limiter does not start goroutines. Remove calls to this method.
-func (l *LeakyBucketLimiter) StopCleanup() {}
+// AllowN records a request that uses n units for the key, if the bucket has
+// space for n units. A rejected request does not use space.
+func (l *LeakyBucket) AllowN(ctx context.Context, key string, n int) (Result, error) {
+	storeKey, err := l.storeKey(key)
+	if err != nil {
+		return Result{}, err
+	}
+	if err := checkN(n, l.capacity); err != nil {
+		return Result{}, err
+	}
+
+	r, err := l.store.LeakyBucket(ctx, storeKey, l.now(), int64(n), float64(l.capacity), l.rate)
+	if err != nil {
+		return Result{}, err
+	}
+	return result(r, l.capacity), nil
+}

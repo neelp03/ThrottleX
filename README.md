@@ -3,7 +3,7 @@
 [![CI](https://github.com/neelp03/throttlex/actions/workflows/ci.yml/badge.svg)](https://github.com/neelp03/throttlex/actions/workflows/ci.yml)
 [![Coverage Status](https://codecov.io/gh/neelp03/throttlex/branch/main/graph/badge.svg)](https://codecov.io/gh/neelp03/throttlex)
 [![Go Report Card](https://goreportcard.com/badge/github.com/neelp03/throttlex?v=1)](https://goreportcard.com/report/github.com/neelp03/throttlex)
-[![GoDoc](https://godoc.org/github.com/neelp03/throttlex?status.svg)](https://godoc.org/github.com/neelp03/throttlex)
+[![Go Reference](https://pkg.go.dev/badge/github.com/neelp03/throttlex/v2.svg)](https://pkg.go.dev/github.com/neelp03/throttlex/v2)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
 ---
@@ -26,7 +26,10 @@ ThrottleX has four rate-limiting algorithms and one concurrency limiter. It keep
   - Concurrency limiter
 - **Two stores**:
   - The memory store, for one process.
-  - The Redis store, for many processes. Each operation is one atomic Lua script. Two processes cannot both use the last unit of a limit.
+  - The Redis store, for many processes. Each operation is one atomic Lua script. Two processes cannot both use the last unit of a limit. Redis Cluster and Redis Sentinel are supported.
+- **Full results**: Each request gives the limit, the remaining units, the time until a retry can succeed, and the time until the limit resets. Use these values for the `RateLimit` and `Retry-After` HTTP headers.
+- **Waits**: `Wait` blocks until the limiter permits a request, or until the context ends.
+- **Weighted requests**: `AllowN` records a request that uses more than one unit.
 - **Flexible keys**: A key can be a user ID, an API key, an email address, or an IPv4 or IPv6 address.
 - **No background goroutines**: The limiters and the memory store do not start goroutines.
 
@@ -37,10 +40,12 @@ ThrottleX has four rate-limiting algorithms and one concurrency limiter. It keep
 Run this command in your Go module:
 
 ```bash
-go get github.com/neelp03/throttlex
+go get github.com/neelp03/throttlex/v2
 ```
 
 ThrottleX needs Go 1.24 or later.
+
+> **NOTE:** If you use ThrottleX v1, read [Migrate to v2](docs/migrating-to-v2.md).
 
 ---
 
@@ -52,29 +57,33 @@ This example permits bursts of 10 requests for each client. After a burst, it pe
 package main
 
 import (
+    "context"
+    "fmt"
     "log"
 
-    "github.com/go-redis/redis/v8"
-    "github.com/neelp03/throttlex/ratelimiter"
-    "github.com/neelp03/throttlex/store"
+    "github.com/neelp03/throttlex/v2/ratelimiter"
+    "github.com/neelp03/throttlex/v2/store"
+    "github.com/redis/go-redis/v9"
 )
 
 func main() {
     redisClient := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
     redisStore := store.NewRedisStore(redisClient)
 
-    // Capacity: 10 tokens. Refill rate: 5 tokens each second.
-    limiter, err := ratelimiter.NewTokenBucketLimiter(redisStore, 10, 5)
+    // Capacity: 10 tokens. Rate: 5 tokens each second.
+    limiter, err := ratelimiter.NewTokenBucket(redisStore, 10, 5)
     if err != nil {
         log.Fatalf("Cannot make the rate limiter: %v", err)
     }
 
-    allowed, err := limiter.Allow("client-id")
+    result, err := limiter.Allow(context.Background(), "client-id")
     if err != nil {
-        log.Printf("Rate limiter error: %v", err)
+        log.Fatalf("Rate limiter error: %v", err)
     }
-    if allowed {
-        // Do the request.
+    if result.Allowed {
+        fmt.Printf("Request permitted. %d of %d remain.\n", result.Remaining, result.Limit)
+    } else {
+        fmt.Printf("Request rejected. Try again in %v.\n", result.RetryAfter)
     }
 }
 ```
@@ -104,8 +113,9 @@ For more information, read [Rate-Limiting Algorithms](docs/algorithms.md).
 - [Getting Started](docs/getting-started.md): Install ThrottleX and make your first limiter.
 - [Rate-Limiting Algorithms](docs/algorithms.md): Learn how each limiter works and when to use it.
 - [Examples](docs/examples.md): Add rate limits to an HTTP server and a gRPC server.
+- [Migrate to v2](docs/migrating-to-v2.md): Change your code from ThrottleX v1 to v2.
 - [Architecture](docs/architecture.md): Learn how the stores keep the limits correct.
-- [API Reference](https://pkg.go.dev/github.com/neelp03/throttlex): Read the documentation for each type and function.
+- [API Reference](https://pkg.go.dev/github.com/neelp03/throttlex/v2): Read the documentation for each type and function.
 
 ---
 

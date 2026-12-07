@@ -1,6 +1,7 @@
 package tests
 
 import (
+	"context"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -8,9 +9,9 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
-	"github.com/go-redis/redis/v8"
-	"github.com/neelp03/throttlex/ratelimiter"
-	"github.com/neelp03/throttlex/store"
+	"github.com/neelp03/throttlex/v2/ratelimiter"
+	"github.com/neelp03/throttlex/v2/store"
+	"github.com/redis/go-redis/v9"
 )
 
 // testStores runs fn once with a MemoryStore and once with a RedisStore. The
@@ -40,96 +41,103 @@ func uniqueKey(t *testing.T) string {
 	return t.Name() + ":" + time.Now().Format(time.RFC3339Nano)
 }
 
-func expectAllowN(t *testing.T, limiter ratelimiter.RateLimiter, key string, n int, want bool) {
+func expectAllowed(t *testing.T, limiter ratelimiter.Limiter, key string, count int, want bool) {
 	t.Helper()
-	for i := 0; i < n; i++ {
-		got, err := limiter.Allow(key)
+	for i := 0; i < count; i++ {
+		r, err := limiter.Allow(context.Background(), key)
 		if err != nil {
 			t.Fatalf("Allow returned error: %v", err)
 		}
-		if got != want {
-			t.Fatalf("request %d: Allow = %v, want %v", i+1, got, want)
+		if r.Allowed != want {
+			t.Fatalf("request %d: Allowed = %v, want %v", i+1, r.Allowed, want)
 		}
 	}
 }
 
-func TestIntegration_FixedWindowLimiter(t *testing.T) {
+func TestIntegration_FixedWindow(t *testing.T) {
 	testStores(t, func(t *testing.T, newStore func() store.Store) {
 		const window = 200 * time.Millisecond
-		limiter, err := ratelimiter.NewFixedWindowLimiter(newStore(), 5, window)
+		limiter, err := ratelimiter.NewFixedWindow(newStore(), 5, window)
 		if err != nil {
-			t.Fatalf("NewFixedWindowLimiter failed: %v", err)
+			t.Fatalf("NewFixedWindow failed: %v", err)
 		}
 		key := uniqueKey(t)
 
 		// Start just after a window boundary so all requests land in one window
 		time.Sleep(time.Until(time.Now().Truncate(window).Add(window)))
-		expectAllowN(t, limiter, key, 5, true)
-		expectAllowN(t, limiter, key, 1, false)
+		expectAllowed(t, limiter, key, 5, true)
+		expectAllowed(t, limiter, key, 1, false)
 
 		time.Sleep(window)
-		expectAllowN(t, limiter, key, 5, true)
+		expectAllowed(t, limiter, key, 5, true)
 	})
 }
 
-func TestIntegration_SlidingWindowLimiter(t *testing.T) {
+func TestIntegration_SlidingWindow(t *testing.T) {
 	testStores(t, func(t *testing.T, newStore func() store.Store) {
 		const window = 200 * time.Millisecond
-		limiter, err := ratelimiter.NewSlidingWindowLimiter(newStore(), 5, window)
+		limiter, err := ratelimiter.NewSlidingWindow(newStore(), 5, window)
 		if err != nil {
-			t.Fatalf("NewSlidingWindowLimiter failed: %v", err)
+			t.Fatalf("NewSlidingWindow failed: %v", err)
 		}
 		key := uniqueKey(t)
 
-		expectAllowN(t, limiter, key, 5, true)
-		expectAllowN(t, limiter, key, 1, false)
+		expectAllowed(t, limiter, key, 5, true)
+		expectAllowed(t, limiter, key, 1, false)
 
 		time.Sleep(window)
-		expectAllowN(t, limiter, key, 5, true)
+		expectAllowed(t, limiter, key, 5, true)
 	})
 }
 
-func TestIntegration_TokenBucketLimiter(t *testing.T) {
+func TestIntegration_TokenBucket(t *testing.T) {
 	testStores(t, func(t *testing.T, newStore func() store.Store) {
-		limiter, err := ratelimiter.NewTokenBucketLimiter(newStore(), 5, 10)
+		limiter, err := ratelimiter.NewTokenBucket(newStore(), 5, 10)
 		if err != nil {
-			t.Fatalf("NewTokenBucketLimiter failed: %v", err)
+			t.Fatalf("NewTokenBucket failed: %v", err)
 		}
 		key := uniqueKey(t)
 
-		expectAllowN(t, limiter, key, 5, true)
-		expectAllowN(t, limiter, key, 1, false)
+		expectAllowed(t, limiter, key, 5, true)
+		r, err := limiter.Allow(context.Background(), key)
+		if err != nil {
+			t.Fatalf("Allow failed: %v", err)
+		}
+		// 10 tokens/s: the next token comes in at most 100ms
+		if r.Allowed || r.Limit != 5 || r.Remaining != 0 || r.RetryAfter <= 0 || r.RetryAfter > 100*time.Millisecond {
+			t.Errorf("Allow on an empty bucket = %+v", r)
+		}
 
-		// 10 tokens/s refills one token every 100ms
-		time.Sleep(150 * time.Millisecond)
-		expectAllowN(t, limiter, key, 1, true)
+		time.Sleep(r.RetryAfter)
+		expectAllowed(t, limiter, key, 1, true)
 	})
 }
 
-func TestIntegration_LeakyBucketLimiter(t *testing.T) {
+func TestIntegration_LeakyBucket(t *testing.T) {
 	testStores(t, func(t *testing.T, newStore func() store.Store) {
-		limiter, err := ratelimiter.NewLeakyBucketLimiter(newStore(), 5, 10)
+		limiter, err := ratelimiter.NewLeakyBucket(newStore(), 5, 10)
 		if err != nil {
-			t.Fatalf("NewLeakyBucketLimiter failed: %v", err)
+			t.Fatalf("NewLeakyBucket failed: %v", err)
 		}
 		key := uniqueKey(t)
 
-		expectAllowN(t, limiter, key, 5, true)
-		expectAllowN(t, limiter, key, 1, false)
+		expectAllowed(t, limiter, key, 5, true)
+		expectAllowed(t, limiter, key, 1, false)
 
-		// 10 requests/s leak one request every 100ms
+		// 10 units/s leak one unit every 100ms
 		time.Sleep(150 * time.Millisecond)
-		expectAllowN(t, limiter, key, 1, true)
-		expectAllowN(t, limiter, key, 1, false)
+		expectAllowed(t, limiter, key, 1, true)
+		expectAllowed(t, limiter, key, 1, false)
 	})
 }
 
-func TestIntegration_ConcurrencyLimiter(t *testing.T) {
+func TestIntegration_Concurrency(t *testing.T) {
 	testStores(t, func(t *testing.T, newStore func() store.Store) {
-		limiter, err := ratelimiter.NewConcurrencyLimiter(newStore(), 2)
+		limiter, err := ratelimiter.NewConcurrency(newStore(), 2)
 		if err != nil {
-			t.Fatalf("NewConcurrencyLimiter failed: %v", err)
+			t.Fatalf("NewConcurrency failed: %v", err)
 		}
+		ctx := context.Background()
 		key := uniqueKey(t)
 
 		var active, maxActive atomic.Int64
@@ -138,12 +146,12 @@ func TestIntegration_ConcurrencyLimiter(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				allowed, err := limiter.Allow(key)
+				r, err := limiter.Allow(ctx, key)
 				if err != nil {
 					t.Errorf("Allow failed: %v", err)
 					return
 				}
-				if !allowed {
+				if !r.Allowed {
 					return
 				}
 				n := active.Add(1)
@@ -155,7 +163,7 @@ func TestIntegration_ConcurrencyLimiter(t *testing.T) {
 				}
 				time.Sleep(50 * time.Millisecond)
 				active.Add(-1)
-				if err := limiter.Release(key); err != nil {
+				if err := limiter.Release(ctx, key); err != nil {
 					t.Errorf("Release failed: %v", err)
 				}
 			}()
@@ -164,6 +172,29 @@ func TestIntegration_ConcurrencyLimiter(t *testing.T) {
 
 		if got := maxActive.Load(); got > 2 {
 			t.Errorf("concurrency limit exceeded: %d requests were active at once", got)
+		}
+	})
+}
+
+func TestIntegration_Wait(t *testing.T) {
+	testStores(t, func(t *testing.T, newStore func() store.Store) {
+		// 20 tokens/s: one token every 50ms
+		limiter, err := ratelimiter.NewTokenBucket(newStore(), 2, 20)
+		if err != nil {
+			t.Fatalf("NewTokenBucket failed: %v", err)
+		}
+		ctx := context.Background()
+		key := uniqueKey(t)
+
+		start := time.Now()
+		for range 5 {
+			if err := ratelimiter.Wait(ctx, limiter, key); err != nil {
+				t.Fatalf("Wait failed: %v", err)
+			}
+		}
+		// 2 tokens are free. The next 3 take about 50ms each.
+		if elapsed := time.Since(start); elapsed < 140*time.Millisecond || elapsed > time.Second {
+			t.Errorf("5 calls to Wait took %v, want about 150ms", elapsed)
 		}
 	})
 }
@@ -177,29 +208,25 @@ func TestIntegration_DistributedInstances(t *testing.T) {
 			requests  = 25
 			limit     = 30
 		)
+		ctx := context.Background()
 		key := uniqueKey(t)
-
-		var limiters []ratelimiter.RateLimiter
-		for range instances {
-			limiter, err := ratelimiter.NewTokenBucketLimiter(newStore(), limit, 0.001)
-			if err != nil {
-				t.Fatalf("NewTokenBucketLimiter failed: %v", err)
-			}
-			limiters = append(limiters, limiter)
-		}
 
 		var allowed atomic.Int64
 		var wg sync.WaitGroup
-		for _, limiter := range limiters {
+		for range instances {
+			limiter, err := ratelimiter.NewTokenBucket(newStore(), limit, 0.001)
+			if err != nil {
+				t.Fatalf("NewTokenBucket failed: %v", err)
+			}
 			for range requests {
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
-					ok, err := limiter.Allow(key)
+					r, err := limiter.Allow(ctx, key)
 					if err != nil {
 						t.Errorf("Allow failed: %v", err)
 					}
-					if ok {
+					if r.Allowed {
 						allowed.Add(1)
 					}
 				}()
@@ -216,31 +243,32 @@ func TestIntegration_DistributedInstances(t *testing.T) {
 func TestIntegration_MultipleLimitersOnOneStore(t *testing.T) {
 	testStores(t, func(t *testing.T, newStore func() store.Store) {
 		s := newStore()
-		perMinute, err := ratelimiter.NewSlidingWindowLimiter(s, 10, time.Minute)
+		perMinute, err := ratelimiter.NewSlidingWindow(s, 10, time.Minute)
 		if err != nil {
-			t.Fatalf("NewSlidingWindowLimiter failed: %v", err)
+			t.Fatalf("NewSlidingWindow failed: %v", err)
 		}
-		burst, err := ratelimiter.NewTokenBucketLimiter(s, 3, 0.001)
+		burst, err := ratelimiter.NewTokenBucket(s, 3, 0.001)
 		if err != nil {
-			t.Fatalf("NewTokenBucketLimiter failed: %v", err)
+			t.Fatalf("NewTokenBucket failed: %v", err)
 		}
+		ctx := context.Background()
 		key := uniqueKey(t)
 
 		// Layered limits on the same client key: the stricter one wins
 		for i := range 10 {
-			okMinute, err := perMinute.Allow(key)
+			minute, err := perMinute.Allow(ctx, key)
 			if err != nil {
 				t.Fatalf("Allow failed: %v", err)
 			}
-			okBurst, err := burst.Allow(key)
+			b, err := burst.Allow(ctx, key)
 			if err != nil {
 				t.Fatalf("Allow failed: %v", err)
 			}
-			if !okMinute {
+			if !minute.Allowed {
 				t.Errorf("request %d: sliding window should allow 10 per minute", i+1)
 			}
-			if want := i < 3; okBurst != want {
-				t.Errorf("request %d: token bucket Allow = %v, want %v", i+1, okBurst, want)
+			if want := i < 3; b.Allowed != want {
+				t.Errorf("request %d: token bucket Allowed = %v, want %v", i+1, b.Allowed, want)
 			}
 		}
 	})

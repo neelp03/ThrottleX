@@ -20,7 +20,7 @@ If you are not sure, use the token bucket.
 
 ### How It Works
 
-The limiter divides time into windows of the same length. Each key has one counter for each window. Each request adds one to the counter. If the counter is more than the limit, the limiter rejects the request. When a new window starts, the counter starts again at zero.
+The limiter divides time into windows of the same length. Each key has one counter for each window. Each permitted request adds one to the counter. If the counter has no space for the request, the limiter rejects the request. A rejected request does not change the counter. When a new window starts, the counter starts again at zero.
 
 ### Advantages
 
@@ -35,7 +35,7 @@ The limiter divides time into windows of the same length. Each key has one count
 
 ```go
 // Permit 10 requests for each key in each minute.
-limiter, err := ratelimiter.NewFixedWindowLimiter(memoryStore, 10, time.Minute)
+limiter, err := ratelimiter.NewFixedWindow(memoryStore, 10, time.Minute)
 ```
 
 The window can be shorter than one second, for example `100 * time.Millisecond`.
@@ -61,7 +61,7 @@ The limiter keeps the time of each permitted request. For each new request, it c
 
 ```go
 // Permit 10 requests for each key in any period of one minute.
-limiter, err := ratelimiter.NewSlidingWindowLimiter(memoryStore, 10, time.Minute)
+limiter, err := ratelimiter.NewSlidingWindow(memoryStore, 10, time.Minute)
 ```
 
 ---
@@ -85,8 +85,8 @@ Each key has a bucket of tokens. A new bucket is full. Each request removes one 
 ### Example
 
 ```go
-// Capacity: 5 tokens. Refill rate: 1 token each second.
-limiter, err := ratelimiter.NewTokenBucketLimiter(memoryStore, 5, 1)
+// Capacity: 5 tokens. Rate: 1 token each second.
+limiter, err := ratelimiter.NewTokenBucket(memoryStore, 5, 1)
 ```
 
 A client can make 5 requests at once. After that, the client can make 1 request each second.
@@ -113,8 +113,8 @@ The token bucket and the leaky bucket are almost the same. The difference is the
 ### Example
 
 ```go
-// Capacity: 5 requests. Leak rate: 2 requests each second.
-limiter, err := ratelimiter.NewLeakyBucketLimiter(memoryStore, 5, 2)
+// Capacity: 5 requests. Rate: 2 requests leak out each second.
+limiter, err := ratelimiter.NewLeakyBucket(memoryStore, 5, 2)
 ```
 
 The leak rate can be less than one. For example, `0.5` is one request every two seconds.
@@ -126,6 +126,8 @@ The leak rate can be less than one. For example, `0.5` is one request every two 
 ### How It Works
 
 The concurrency limiter does not count requests over time. It counts the requests that are in progress. Each request uses one slot. When the request is complete, call `Release` to make the slot free.
+
+The limiter cannot know when a slot becomes free. Thus, `RetryAfter` is always zero. If you use `Wait` with this limiter, `Wait` tries again every 10 milliseconds.
 
 ### Advantages
 
@@ -141,16 +143,16 @@ The concurrency limiter does not count requests over time. It counts the request
 
 ```go
 // Permit 5 requests in progress for each key.
-limiter, err := ratelimiter.NewConcurrencyLimiter(memoryStore, 5)
+limiter, err := ratelimiter.NewConcurrency(memoryStore, 5)
 if err != nil {
     log.Fatal(err)
 }
 
-allowed, err := limiter.Allow("user1")
-if err != nil || !allowed {
+result, err := limiter.Allow(ctx, "user1")
+if err != nil || !result.Allowed {
     return
 }
-defer limiter.Release("user1")
+defer func() { _ = limiter.Release(ctx, "user1") }()
 // Do the request.
 ```
 
@@ -161,10 +163,10 @@ defer limiter.Release("user1")
 You can use more than one limiter for the same request. For example, permit 1000 requests each hour, and permit bursts of only 10 requests:
 
 ```go
-hourly, _ := ratelimiter.NewSlidingWindowLimiter(redisStore, 1000, time.Hour)
-burst, _ := ratelimiter.NewTokenBucketLimiter(redisStore, 10, 1)
+hourly, _ := ratelimiter.NewSlidingWindow(redisStore, 1000, time.Hour)
+burst, _ := ratelimiter.NewTokenBucket(redisStore, 10, 1)
 ```
 
-Call `Allow` on each limiter. Do the request only if all limiters return `true`.
+Call `Allow` on each limiter. Do the request only if `Allowed` is `true` for all limiters.
 
 > **NOTE:** A rejected request can use a unit of a limit. For example, if the token bucket permits a request and the sliding window rejects it, the token bucket does not give back the token.

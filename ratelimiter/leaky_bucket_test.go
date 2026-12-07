@@ -4,95 +4,67 @@ import (
 	"testing"
 	"time"
 
-	"github.com/neelp03/throttlex/store"
+	"github.com/neelp03/throttlex/v2/store"
 )
 
-func newTestLeakyBucket(t *testing.T, capacity int, leakRate float64) (*LeakyBucketLimiter, *fakeClock) {
+func newTestLeakyBucket(t *testing.T, capacity int, rate float64) (*LeakyBucket, *fakeClock) {
 	t.Helper()
-	limiter, err := NewLeakyBucketLimiter(store.NewMemoryStore(), capacity, leakRate)
-	if err != nil {
-		t.Fatalf("NewLeakyBucketLimiter failed: %v", err)
-	}
 	clock := newFakeClock()
-	limiter.now = clock.Now
+	limiter, err := NewLeakyBucket(store.NewMemoryStore(), capacity, rate, withClock(clock))
+	if err != nil {
+		t.Fatalf("NewLeakyBucket failed: %v", err)
+	}
 	return limiter, clock
 }
 
-func TestLeakyBucketLimiter(t *testing.T) {
+func TestLeakyBucket(t *testing.T) {
 	limiter, clock := newTestLeakyBucket(t, 5, 1)
 
-	expectAllowN(t, limiter, "user1", 5, true)
-	expectAllow(t, limiter, "user1", false)
+	expectAllowN(t, limiter, "user1", 5, Result{Allowed: true, Limit: 5, Remaining: 0, ResetAfter: 5 * time.Second})
+	expectAllowN(t, limiter, "user1", 2, Result{Limit: 5, Remaining: 0, RetryAfter: 2 * time.Second, ResetAfter: 5 * time.Second})
 
-	// One request leaks out every second
+	// One unit leaks out every second
 	clock.Advance(999 * time.Millisecond)
-	expectAllow(t, limiter, "user1", false)
+	expectAllowed(t, limiter, "user1", 1, false)
 	clock.Advance(time.Millisecond)
-	expectAllow(t, limiter, "user1", true)
-	expectAllow(t, limiter, "user1", false)
+	expectAllowed(t, limiter, "user1", 1, true)
+	expectAllowed(t, limiter, "user1", 1, false)
 
 	// An empty bucket holds no more than capacity
 	clock.Advance(time.Hour)
-	expectAllowN(t, limiter, "user1", 5, true)
-	expectAllow(t, limiter, "user1", false)
+	expectAllowed(t, limiter, "user1", 5, true)
+	expectAllowed(t, limiter, "user1", 1, false)
 }
 
-func TestLeakyBucketLimiter_LeakRateAboveOnePerSecond(t *testing.T) {
-	// Before the fix, leak rates above 1/s never advanced the last leak time,
+func TestLeakyBucket_RateAboveOnePerSecond(t *testing.T) {
+	// Before a fix, leak rates above 1/s never advanced the last leak time,
 	// so after the first leak the limiter allowed every request.
 	limiter, clock := newTestLeakyBucket(t, 1, 10)
 
-	expectAllow(t, limiter, "user1", true)
-	expectAllow(t, limiter, "user1", false)
-
+	expectAllowed(t, limiter, "user1", 1, true)
+	expectAllowed(t, limiter, "user1", 1, false)
 	for range 10 {
 		clock.Advance(100 * time.Millisecond)
-		expectAllow(t, limiter, "user1", true)
-		expectAllowN(t, limiter, "user1", 10, false)
+		expectAllowed(t, limiter, "user1", 1, true)
+		expectAllowed(t, limiter, "user1", 10, false)
 	}
 }
 
-func TestLeakyBucketLimiter_FractionalLeak(t *testing.T) {
+func TestLeakyBucket_FractionalLeak(t *testing.T) {
 	limiter, clock := newTestLeakyBucket(t, 1, 2)
 
-	expectAllow(t, limiter, "user1", true)
-	// Partial leaks accumulate: two 250ms steps leak one request at 2/s
+	expectAllowed(t, limiter, "user1", 1, true)
+	// Partial leaks accumulate: two 250ms steps leak one unit at 2/s
 	clock.Advance(250 * time.Millisecond)
-	expectAllow(t, limiter, "user1", false)
+	expectAllowed(t, limiter, "user1", 1, false)
 	clock.Advance(250 * time.Millisecond)
-	expectAllow(t, limiter, "user1", true)
+	expectAllowed(t, limiter, "user1", 1, true)
 }
 
-func TestLeakyBucketLimiter_KeysAreIndependent(t *testing.T) {
-	limiter, _ := newTestLeakyBucket(t, 1, 1)
-
-	expectAllow(t, limiter, "user1", true)
-	expectAllow(t, limiter, "user2", true)
-	expectAllow(t, limiter, "user1", false)
-}
-
-func TestLeakyBucketLimiter_Concurrent(t *testing.T) {
+func TestLeakyBucket_Concurrent(t *testing.T) {
 	limiter, _ := newTestLeakyBucket(t, 50, 0.001)
 
 	if got := countAllowed(t, limiter, "user1", 200); got != 50 {
 		t.Errorf("allowed %d concurrent requests, want 50", got)
 	}
-}
-
-func TestNewLeakyBucketLimiter_InvalidParameters(t *testing.T) {
-	s := store.NewMemoryStore()
-	if _, err := NewLeakyBucketLimiter(s, 0, 1); err == nil {
-		t.Error("expected error for capacity <= 0")
-	}
-	if _, err := NewLeakyBucketLimiter(s, 1, 0); err == nil {
-		t.Error("expected error for leakRate <= 0")
-	}
-	if _, err := NewLeakyBucketLimiter(nil, 1, 1); err == nil {
-		t.Error("expected error for nil store")
-	}
-}
-
-func TestLeakyBucketLimiter_StoreError(t *testing.T) {
-	limiter, _ := NewLeakyBucketLimiter(errorStore{}, 1, 1)
-	expectStoreError(t, limiter)
 }

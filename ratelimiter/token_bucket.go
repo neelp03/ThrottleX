@@ -1,60 +1,62 @@
 package ratelimiter
 
 import (
+	"context"
 	"errors"
-	"time"
 
-	"github.com/neelp03/throttlex/store"
+	"github.com/neelp03/throttlex/v2/store"
 )
 
-// TokenBucketLimiter gives each key a bucket of tokens. Each request uses one
-// token. Tokens go back into the bucket at a constant rate. The bucket cannot
-// hold more tokens than its capacity.
+// TokenBucket gives each key a bucket of tokens. Each unit of a request uses
+// one token. Tokens go back into the bucket at a constant rate. The bucket
+// cannot hold more tokens than its capacity.
 //
 // A client can make a burst of requests up to the capacity. After the burst,
 // the client can make requests only at the refill rate.
-type TokenBucketLimiter struct {
-	store      store.Store // Storage backend to keep track of token bucket states
-	capacity   float64     // Maximum number of tokens in the bucket (burst capacity)
-	refillRate float64     // Tokens added to the bucket per second
-	now        clock
+type TokenBucket struct {
+	base
+	capacity int64
+	rate     float64
 }
 
-// NewTokenBucketLimiter makes a TokenBucketLimiter.
+// NewTokenBucket makes a TokenBucket limiter.
 //
 // The capacity is the maximum number of tokens in a bucket. This is the
-// largest burst of requests. The refillRate is the number of tokens added
-// to the bucket each second. A new bucket is full.
-func NewTokenBucketLimiter(store store.Store, capacity, refillRate float64) (*TokenBucketLimiter, error) {
+// largest burst of requests. The rate is the number of tokens added to the
+// bucket each second. The rate can be less than one. A new bucket is full.
+func NewTokenBucket(s store.Store, capacity int, rate float64, opts ...Option) (*TokenBucket, error) {
 	if capacity <= 0 {
-		return nil, errors.New("capacity must be greater than zero")
+		return nil, errors.New("ratelimiter: capacity must be greater than zero")
 	}
-	if refillRate <= 0 {
-		return nil, errors.New("refillRate must be greater than zero")
+	if rate <= 0 {
+		return nil, errors.New("ratelimiter: rate must be greater than zero")
 	}
-	if store == nil {
-		return nil, errors.New("store cannot be nil")
+	b, err := newBase(s, "tb", opts)
+	if err != nil {
+		return nil, err
 	}
-
-	return &TokenBucketLimiter{
-		store:      store,
-		capacity:   capacity,
-		refillRate: refillRate,
-		now:        time.Now,
-	}, nil
+	return &TokenBucket{base: b, capacity: int64(capacity), rate: rate}, nil
 }
 
-// Allow records a request for the key. If the bucket has a token, Allow
-// removes one token and returns true. If the bucket is empty, Allow returns false.
-func (l *TokenBucketLimiter) Allow(key string) (bool, error) {
-	// Input validation
-	if err := validateKey(key); err != nil {
-		return false, err
-	}
-	return l.store.TokenBucket(tokenBucketPrefix+key, l.now(), l.capacity, l.refillRate)
+// Allow records one request for the key.
+func (l *TokenBucket) Allow(ctx context.Context, key string) (Result, error) {
+	return l.AllowN(ctx, key, 1)
 }
 
-// StopCleanup does nothing. It is only for compatibility with earlier versions.
-//
-// Deprecated: The limiter does not start goroutines. Remove calls to this method.
-func (l *TokenBucketLimiter) StopCleanup() {}
+// AllowN records a request that uses n tokens for the key, if the bucket has
+// n tokens. A rejected request does not use tokens.
+func (l *TokenBucket) AllowN(ctx context.Context, key string, n int) (Result, error) {
+	storeKey, err := l.storeKey(key)
+	if err != nil {
+		return Result{}, err
+	}
+	if err := checkN(n, l.capacity); err != nil {
+		return Result{}, err
+	}
+
+	r, err := l.store.TokenBucket(ctx, storeKey, l.now(), int64(n), float64(l.capacity), l.rate)
+	if err != nil {
+		return Result{}, err
+	}
+	return result(r, l.capacity), nil
+}

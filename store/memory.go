@@ -1,7 +1,9 @@
 package store
 
 import (
+	"context"
 	"math"
+	"slices"
 	"sync"
 	"time"
 )
@@ -17,7 +19,7 @@ const sweepInterval = time.Minute
 type MemoryStore struct {
 	mu             sync.Mutex
 	counters       expiringMap[int64]
-	slidingWindows expiringMap[[]int64]
+	slidingWindows expiringMap[[]time.Time]
 	tokenBuckets   expiringMap[tokenBucketState]
 	leakyBuckets   expiringMap[leakyBucketState]
 }
@@ -36,65 +38,79 @@ type leakyBucketState struct {
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
 		counters:       newExpiringMap[int64](),
-		slidingWindows: newExpiringMap[[]int64](),
+		slidingWindows: newExpiringMap[[]time.Time](),
 		tokenBuckets:   newExpiringMap[tokenBucketState](),
 		leakyBuckets:   newExpiringMap[leakyBucketState](),
 	}
 }
 
-// Increment adds delta to the counter of the key and returns the new value.
-// The value cannot go below zero. A new counter expires after the expiration duration.
-func (s *MemoryStore) Increment(key string, delta int64, expiration time.Duration) (int64, error) {
+// Counter adds delta to the counter of the key if the new value is not more than limit.
+func (s *MemoryStore) Counter(ctx context.Context, key string, delta, limit int64, ttl time.Duration) (bool, int64, error) {
+	if err := ctx.Err(); err != nil {
+		return false, 0, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	now := time.Now()
-	count, expiresAt, exists := s.counters.get(key, now)
-	if !exists {
-		expiresAt = now.Add(expiration)
+	value, _, _ := s.counters.get(key, now)
+	if delta > 0 && value+delta > limit {
+		return false, value, nil
 	}
-	count = max(count+delta, 0)
-	s.counters.set(key, count, expiresAt)
-	return count, nil
+	value = max(0, value+delta)
+	s.counters.set(key, value, now.Add(ttl))
+	return true, value, nil
 }
 
-// GetCounter returns the value of the counter of the key, or 0 if it does not exist.
-func (s *MemoryStore) GetCounter(key string) (int64, error) {
+// SlidingWindow adds n entries at now if the window has space for them.
+func (s *MemoryStore) SlidingWindow(ctx context.Context, key string, now time.Time, window time.Duration, n, limit int64) (Result, error) {
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	count, _, _ := s.counters.get(key, time.Now())
-	return count, nil
+	entries, expiresAt, _ := s.slidingWindows.get(key, now)
+
+	// Remove the entries that have left the window. The entries are in time order.
+	entries = entries[firstAfter(entries, now.Add(-window)):]
+
+	allowed := int64(len(entries))+n <= limit
+	var retryEntry time.Time
+	if allowed {
+		// Callers can give times that are slightly out of order, so insert in time order
+		entries = slices.Insert(entries, firstAfter(entries, now), slices.Repeat([]time.Time{now}, int(n))...)
+		expiresAt = now.Add(window)
+	} else {
+		retryEntry = entries[int64(len(entries))+n-limit-1]
+	}
+	s.slidingWindows.set(key, entries, expiresAt)
+
+	count := int64(len(entries))
+	var newest time.Time
+	if count > 0 {
+		newest = entries[count-1]
+	}
+	return slidingWindowResult(allowed, count, newest, retryEntry, now, window, limit), nil
 }
 
-// SlidingWindow adds an entry at now if the window has fewer than limit entries.
-// It returns true if it added the entry.
-func (s *MemoryStore) SlidingWindow(key string, now time.Time, window time.Duration, limit int64) (bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	timestamps, expiresAt, _ := s.slidingWindows.get(key, now)
-
-	// Drop timestamps that have left the window
-	cutoff := now.Add(-window).UnixNano()
-	kept := timestamps[:0]
-	for _, ts := range timestamps {
-		if ts > cutoff {
-			kept = append(kept, ts)
+// firstAfter returns the index of the first time in sorted times that is after t.
+func firstAfter(times []time.Time, t time.Time) int {
+	i, _ := slices.BinarySearchFunc(times, t, func(e, t time.Time) int {
+		if e.After(t) {
+			return 1
 		}
-	}
-
-	if int64(len(kept)) >= limit {
-		s.slidingWindows.set(key, kept, expiresAt)
-		return false, nil
-	}
-	s.slidingWindows.set(key, append(kept, now.UnixNano()), now.Add(window))
-	return true, nil
+		return -1
+	})
+	return i
 }
 
 // TokenBucket adds tokens for the time since the last request. Then it
-// removes one token if possible. It returns true if it removed a token.
-func (s *MemoryStore) TokenBucket(key string, now time.Time, capacity, refillRate float64) (bool, error) {
+// removes n tokens if the bucket has them.
+func (s *MemoryStore) TokenBucket(ctx context.Context, key string, now time.Time, n int64, capacity, rate float64) (Result, error) {
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -105,21 +121,24 @@ func (s *MemoryStore) TokenBucket(key string, now time.Time, capacity, refillRat
 
 	// Elapsed time is clamped at zero in case of clock skew between callers
 	if elapsed := now.Sub(state.lastUpdate); elapsed > 0 {
-		state.tokens = math.Min(capacity, state.tokens+elapsed.Seconds()*refillRate)
+		state.tokens = math.Min(capacity, state.tokens+elapsed.Seconds()*rate)
 		state.lastUpdate = now
 	}
 
-	allowed := state.tokens >= 1
+	allowed := state.tokens >= float64(n)
 	if allowed {
-		state.tokens--
+		state.tokens -= float64(n)
 	}
-	s.tokenBuckets.set(key, state, now.Add(bucketTTL(capacity, refillRate)))
-	return allowed, nil
+	s.tokenBuckets.set(key, state, now.Add(bucketTTL(capacity, rate)))
+	return tokenBucketResult(allowed, state.tokens, n, capacity, rate), nil
 }
 
 // LeakyBucket removes units for the time since the last request. Then it
-// adds one unit if the bucket has space. It returns true if it added the unit.
-func (s *MemoryStore) LeakyBucket(key string, now time.Time, capacity int64, leakRate float64) (bool, error) {
+// adds n units if the bucket has space for them.
+func (s *MemoryStore) LeakyBucket(ctx context.Context, key string, now time.Time, n int64, capacity, rate float64) (Result, error) {
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -130,16 +149,16 @@ func (s *MemoryStore) LeakyBucket(key string, now time.Time, capacity int64, lea
 
 	// Elapsed time is clamped at zero in case of clock skew between callers
 	if elapsed := now.Sub(state.lastLeak); elapsed > 0 {
-		state.level = math.Max(0, state.level-elapsed.Seconds()*leakRate)
+		state.level = math.Max(0, state.level-elapsed.Seconds()*rate)
 		state.lastLeak = now
 	}
 
-	allowed := state.level+1 <= float64(capacity)
+	allowed := state.level+float64(n) <= capacity
 	if allowed {
-		state.level++
+		state.level += float64(n)
 	}
-	s.leakyBuckets.set(key, state, now.Add(bucketTTL(float64(capacity), leakRate)))
-	return allowed, nil
+	s.leakyBuckets.set(key, state, now.Add(bucketTTL(capacity, rate)))
+	return leakyBucketResult(allowed, state.level, n, capacity, rate), nil
 }
 
 // expiringMap is a map whose entries expire. It is not safe for concurrent use.

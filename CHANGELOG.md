@@ -2,26 +2,44 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
-### Fixed
-- **Goroutine leak**: The memory store started one goroutine for each token bucket and leaky bucket request. Each goroutine stayed for 24 hours. Now the memory store does not start goroutines.
-- **Leaky bucket**: When the leak rate was more than 1 request each second, the limiter permitted all requests. Now the limit is correct for all leak rates.
-- **Fixed window**: A window shorter than one second caused a panic. A window of 1.5 seconds became 1 second. Now all window lengths are correct.
-- **Redis race conditions**: The sliding window, token bucket and leaky bucket read the data and then wrote it in two steps. Many processes could go above the limit. Now each operation is one atomic Lua script.
-- **Sliding window memory**: The memory store did not remove old entries. Its memory increased with each request. Now it removes old entries.
-- **Sliding window on Redis**: Two requests at the same time counted as one request. Now each request counts.
-- **Key collisions**: Different limiter types used the same store key for the same client key. Now each limiter type adds its own prefix, for example `throttlex:tb:`.
-- **Short Redis expiration**: An expiration shorter than one second became `EXPIRE 0`. Redis then removed the key immediately. Now Redis gets the expiration in milliseconds.
-- **Counters**: A counter could go below zero. Now the minimum value is zero.
-
-### Changed
-- **Keys**: A key can now contain any characters except control characters. Thus, you can use IPv6 addresses and email addresses as keys. The maximum length is 256 bytes.
-- **`store.Store` interface**: The get and set methods for each algorithm are replaced by the atomic methods `SlidingWindow`, `TokenBucket` and `LeakyBucket`. The types `TokenBucketState` and `LeakyBucketState` are removed. If you wrote your own store, update it.
-- **`StopCleanup`**: This method does nothing now. The limiters do not start goroutines. Remove calls to this method.
-- **Tests**: The tests do not need a Redis server. They use miniredis if `REDIS_ADDR` is not set. The limiter tests use a fake clock, so they run in seconds.
+## [Unreleased] - v2.0.0
+This is a major version. The module path is now `github.com/neelp03/throttlex/v2`. To change your code, read [Migrate to v2](docs/migrating-to-v2.md).
 
 ### Added
-- **Documentation**: The `docs` directory contains a getting started guide, the algorithms, examples and the architecture. All documentation uses ASD-STE100 Simplified Technical English.
+- **Result**: `Allow` returns a `Result` with `Allowed`, `Limit`, `Remaining`, `RetryAfter` and `ResetAfter`. Use these values for the `RateLimit` and `Retry-After` HTTP headers.
+- **Context**: All operations take a `context.Context`.
+- **`AllowN`**: Records a request that uses more than one unit.
+- **`Wait` and `WaitN`**: Block until a limiter permits a request, or until the context ends.
+- **`WithPrefix`**: Keeps the data of two limiters of the same type separate in one store.
+- **Redis Cluster and Sentinel**: `store.NewRedisStore` accepts a `redis.UniversalClient`.
+- **Errors**: `ErrInvalidKey`, `ErrInvalidN` and `ErrWaitExceedsDeadline`. Use `errors.Is` to identify them.
+- **Documentation**: The `docs` directory contains a getting started guide, the algorithms, examples, the architecture and a migration guide. All documentation uses ASD-STE100 Simplified Technical English.
+
+### Changed
+- **Redis client**: ThrottleX now uses `github.com/redis/go-redis/v9`.
+- **Names**: The limiter types are now `FixedWindow`, `SlidingWindow`, `TokenBucket`, `LeakyBucket` and `Concurrency`. The interface is now `Limiter`. The factory is now `New`.
+- **Rejected requests**: A rejected request does not use units of a fixed window.
+- **Keys**: A key can now contain any characters except control characters. Thus, you can use IPv6 addresses and email addresses as keys. The maximum length is 256 bytes.
+- **Store keys**: Each limiter type adds its own prefix to the store key, for example `throttlex:tb:`. Different limiter types can use the same store and the same key.
+- **`store.Store` interface**: Each algorithm is now one atomic method: `Counter`, `SlidingWindow`, `TokenBucket` and `LeakyBucket`. If you wrote your own store, update it.
+- **`Release`**: It runs also when its context is canceled.
+- **Tests**: The tests do not need a Redis server. They use miniredis if `REDIS_ADDR` is not set. The limiter tests use a fake clock, so they run in seconds.
+
+### Removed
+- **`StopCleanup`**: The limiters and the memory store do not start goroutines.
+- **`TokenBucketState` and `LeakyBucketState`**: The stores keep their data in their own format.
+
+### Fixed
+- **Goroutine leak**: The memory store started one goroutine for each token bucket and leaky bucket request. Each goroutine stayed for 24 hours.
+- **Leaky bucket**: When the leak rate was more than 1 request each second, the limiter permitted all requests.
+- **Fixed window**: A window shorter than one second caused a panic. A window of 1.5 seconds became 1 second.
+- **Redis race conditions**: The sliding window, token bucket and leaky bucket read the data and then wrote it in two steps. Many processes could go above the limit. Now each operation is one atomic Lua script.
+- **Sliding window memory**: The memory store did not remove old entries. Its memory increased with each request.
+- **Sliding window on Redis**: Two requests at the same time counted as one request.
+- **Key collisions**: Different limiter types used the same store key for the same client key.
+- **Short Redis expiration**: An expiration shorter than one second became `EXPIRE 0`. Redis then removed the key immediately.
+- **Counters**: A counter could go below zero.
+- **Factory**: On an error, the factory returned an interface that contained a nil pointer. The interface was not equal to `nil`.
 
 ## [v1.0.0-rc2] - 2024-10-30
 ### Added

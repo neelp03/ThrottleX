@@ -1,42 +1,109 @@
 package store
 
 import (
+	"context"
 	"math"
 	"time"
 )
+
+// Result is the result of one store operation.
+type Result struct {
+	// Allowed is true if the store recorded the request.
+	Allowed bool
+	// Remaining is the number of units that a request can use now.
+	Remaining int64
+	// RetryAfter is the time until the same request can succeed.
+	// It is zero if Allowed is true.
+	RetryAfter time.Duration
+	// ResetAfter is the time until the key has all of its units again.
+	ResetAfter time.Duration
+}
 
 // Store is the interface for storage backends.
 //
 // Each method must be atomic for its key. When many goroutines or processes
 // use the same key at the same time, no method can read or write incomplete data.
+//
+// Each method records n units for one request. The caller makes sure that n is
+// at least 1 and not more than the limit or capacity.
 type Store interface {
-	// Increment adds delta to the counter of the key and returns the new value.
-	// The value cannot go below zero. If the counter has no expiration time,
-	// Increment sets the counter to expire after the expiration duration.
-	Increment(key string, delta int64, expiration time.Duration) (int64, error)
-	// GetCounter returns the value of the counter of the key.
-	// If the counter does not exist, GetCounter returns 0.
-	GetCounter(key string) (int64, error)
+	// Counter adds delta to the counter of the key. If delta is more than zero
+	// and the new value is more than limit, Counter does not change the counter
+	// and returns false. The value cannot go below zero. Counter returns the
+	// value after the operation. When Counter changes the counter, it sets the
+	// counter to expire after ttl.
+	Counter(ctx context.Context, key string, delta, limit int64, ttl time.Duration) (allowed bool, value int64, err error)
 
 	// SlidingWindow removes the entries at or before the time now minus window.
-	// If fewer than limit entries stay, it adds an entry at now and returns true.
-	// If not, it returns false.
-	SlidingWindow(key string, now time.Time, window time.Duration, limit int64) (bool, error)
+	// If the window has space for n more entries below limit, it adds n entries at now.
+	SlidingWindow(ctx context.Context, key string, now time.Time, window time.Duration, n, limit int64) (Result, error)
 
-	// TokenBucket adds tokens to the bucket at refillRate tokens each second,
-	// up to capacity. Then, if the bucket has a token, it removes one token and
-	// returns true. If not, it returns false. A new bucket is full.
-	TokenBucket(key string, now time.Time, capacity, refillRate float64) (bool, error)
+	// TokenBucket adds tokens to the bucket at rate tokens each second, up to
+	// capacity. Then, if the bucket has n tokens, it removes them. A new bucket is full.
+	TokenBucket(ctx context.Context, key string, now time.Time, n int64, capacity, rate float64) (Result, error)
 
-	// LeakyBucket removes units from the bucket at leakRate units each second.
-	// Then, if the bucket has space for one more unit below capacity, it adds
-	// one unit and returns true. If not, it returns false. A new bucket is empty.
-	LeakyBucket(key string, now time.Time, capacity int64, leakRate float64) (bool, error)
+	// LeakyBucket removes units from the bucket at rate units each second.
+	// Then, if the bucket has space for n more units below capacity, it adds
+	// them. A new bucket is empty.
+	LeakyBucket(ctx context.Context, key string, now time.Time, n int64, capacity, rate float64) (Result, error)
 }
 
 // bucketTTL returns the time to keep the data of a bucket. This is the time
 // for an empty token bucket to fill, or for a full leaky bucket to become
 // empty, plus one second. After this time, a new bucket has the same state.
 func bucketTTL(capacity, rate float64) time.Duration {
-	return time.Duration(math.Ceil(capacity/rate*float64(time.Second))) + time.Second
+	return seconds(capacity/rate) + time.Second
+}
+
+// tokenBucketResult makes the Result of a token bucket that has the given
+// number of tokens after the operation.
+func tokenBucketResult(allowed bool, tokens float64, n int64, capacity, rate float64) Result {
+	r := Result{
+		Allowed:    allowed,
+		Remaining:  int64(math.Floor(tokens)),
+		ResetAfter: seconds((capacity - tokens) / rate),
+	}
+	if !allowed {
+		r.RetryAfter = seconds((float64(n) - tokens) / rate)
+	}
+	return r
+}
+
+// leakyBucketResult makes the Result of a leaky bucket that has the given
+// level after the operation.
+func leakyBucketResult(allowed bool, level float64, n int64, capacity, rate float64) Result {
+	r := Result{
+		Allowed:    allowed,
+		Remaining:  int64(math.Floor(capacity - level)),
+		ResetAfter: seconds(level / rate),
+	}
+	if !allowed {
+		r.RetryAfter = seconds((level + float64(n) - capacity) / rate)
+	}
+	return r
+}
+
+// slidingWindowResult makes the Result of a sliding window that has count
+// entries after the operation. The newest entry is at newest. If the request
+// was not allowed, the request can succeed when the entry at retryEntry leaves
+// the window.
+func slidingWindowResult(allowed bool, count int64, newest, retryEntry, now time.Time, window time.Duration, limit int64) Result {
+	r := Result{Allowed: allowed, Remaining: max(0, limit-count)}
+	if count > 0 {
+		r.ResetAfter = max(0, newest.Add(window).Sub(now))
+	}
+	if !allowed {
+		r.RetryAfter = max(0, retryEntry.Add(window).Sub(now))
+	}
+	return r
+}
+
+// seconds converts s seconds to a Duration. It rounds up to the next
+// microsecond, so that a caller that waits for the Duration does not wake
+// too early. Negative values become zero.
+func seconds(s float64) time.Duration {
+	if s <= 0 {
+		return 0
+	}
+	return time.Duration(math.Ceil(s*1e6)) * time.Microsecond
 }

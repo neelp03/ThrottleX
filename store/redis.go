@@ -5,44 +5,60 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"strconv"
 	"sync/atomic"
 	"time"
 
-	"github.com/go-redis/redis/v8"
+	"github.com/redis/go-redis/v9"
 )
 
 // Each operation runs as a single Lua script, so it is atomic even when many
-// application instances share the same Redis. Times are passed in microseconds,
-// which keeps them exactly representable as Lua numbers (doubles). Timestamps are
-// written back as the strings they were passed in as, because Lua's tostring
-// keeps only 14 significant digits.
+// application instances share the same Redis. Each script uses only one key,
+// so the scripts also work with Redis Cluster.
+//
+// Times are passed in microseconds, which keeps them exactly representable as
+// Lua numbers (doubles). Timestamps are written back as the strings they were
+// passed in as, and floats are returned as strings, because Lua's tostring
+// keeps only 14 significant digits and Redis truncates returned numbers to integers.
 
-var incrementScript = redis.NewScript(`
-local count = redis.call('INCRBY', KEYS[1], ARGV[1])
-if count < 0 then
-	redis.call('SET', KEYS[1], 0)
-	count = 0
+var counterScript = redis.NewScript(`
+local value = tonumber(redis.call('GET', KEYS[1]) or '0')
+local delta = tonumber(ARGV[1])
+if delta > 0 and value + delta > tonumber(ARGV[2]) then
+	return {0, value}
 end
-if redis.call('PTTL', KEYS[1]) < 0 then
-	redis.call('PEXPIRE', KEYS[1], ARGV[2])
-end
-return count
+value = math.max(0, value + delta)
+redis.call('SET', KEYS[1], value, 'PX', ARGV[3])
+return {1, value}
 `)
 
 var slidingWindowScript = redis.NewScript(`
+local n = tonumber(ARGV[3])
+local limit = tonumber(ARGV[4])
 redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[2])
-if redis.call('ZCARD', KEYS[1]) >= tonumber(ARGV[3]) then
-	return 0
+local count = redis.call('ZCARD', KEYS[1])
+local allowed = 0
+local retry = ''
+if count + n <= limit then
+	for i = 1, n do
+		redis.call('ZADD', KEYS[1], ARGV[1], ARGV[6] .. i)
+	end
+	count = count + n
+	redis.call('PEXPIRE', KEYS[1], ARGV[5])
+	allowed = 1
+else
+	local k = count + n - limit - 1
+	retry = redis.call('ZRANGE', KEYS[1], k, k, 'WITHSCORES')[2] or ''
 end
-redis.call('ZADD', KEYS[1], ARGV[1], ARGV[4])
-redis.call('PEXPIRE', KEYS[1], ARGV[5])
-return 1
+local newest = redis.call('ZRANGE', KEYS[1], -1, -1, 'WITHSCORES')[2] or ''
+return {allowed, count, retry, newest}
 `)
 
 var tokenBucketScript = redis.NewScript(`
 local now = tonumber(ARGV[1])
-local capacity = tonumber(ARGV[2])
-local rate = tonumber(ARGV[3])
+local n = tonumber(ARGV[2])
+local capacity = tonumber(ARGV[3])
+local rate = tonumber(ARGV[4])
 local state = redis.call('HMGET', KEYS[1], 'tokens', 'last_update')
 local tokens = tonumber(state[1])
 local last = tonumber(state[2])
@@ -57,19 +73,21 @@ if now > last then
 	last_str = ARGV[1]
 end
 local allowed = 0
-if tokens >= 1 then
-	tokens = tokens - 1
+if tokens >= n then
+	tokens = tokens - n
 	allowed = 1
 end
-redis.call('HSET', KEYS[1], 'tokens', string.format('%.17g', tokens), 'last_update', last_str)
-redis.call('PEXPIRE', KEYS[1], ARGV[4])
-return allowed
+local tokens_str = string.format('%.17g', tokens)
+redis.call('HSET', KEYS[1], 'tokens', tokens_str, 'last_update', last_str)
+redis.call('PEXPIRE', KEYS[1], ARGV[5])
+return {allowed, tokens_str}
 `)
 
 var leakyBucketScript = redis.NewScript(`
 local now = tonumber(ARGV[1])
-local capacity = tonumber(ARGV[2])
-local rate = tonumber(ARGV[3])
+local n = tonumber(ARGV[2])
+local capacity = tonumber(ARGV[3])
+local rate = tonumber(ARGV[4])
 local state = redis.call('HMGET', KEYS[1], 'level', 'last_leak')
 local level = tonumber(state[1])
 local last = tonumber(state[2])
@@ -84,13 +102,14 @@ if now > last then
 	last_str = ARGV[1]
 end
 local allowed = 0
-if level + 1 <= capacity then
-	level = level + 1
+if level + n <= capacity then
+	level = level + n
 	allowed = 1
 end
-redis.call('HSET', KEYS[1], 'level', string.format('%.17g', level), 'last_leak', last_str)
-redis.call('PEXPIRE', KEYS[1], ARGV[4])
-return allowed
+local level_str = string.format('%.17g', level)
+redis.call('HSET', KEYS[1], 'level', level_str, 'last_leak', last_str)
+redis.call('PEXPIRE', KEYS[1], ARGV[5])
+return {allowed, level_str}
 `)
 
 // RedisStore is a Store that keeps its data in Redis. Many processes can use
@@ -101,8 +120,7 @@ return allowed
 // Keep the clocks of all computers that use the same Redis synchronized,
 // for example with NTP.
 type RedisStore struct {
-	client *redis.Client
-	ctx    context.Context
+	client redis.UniversalClient
 
 	// memberPrefix and seq make sliding window entries unique across instances,
 	// so two requests recorded in the same microsecond are both counted.
@@ -110,61 +128,116 @@ type RedisStore struct {
 	seq          atomic.Uint64
 }
 
-// NewRedisStore makes a RedisStore that uses the client.
-func NewRedisStore(client *redis.Client) *RedisStore {
+// NewRedisStore makes a RedisStore that uses the client. The client can be a
+// *redis.Client, a *redis.ClusterClient or a failover client for Redis Sentinel.
+func NewRedisStore(client redis.UniversalClient) *RedisStore {
 	b := make([]byte, 8)
 	_, _ = rand.Read(b) // crypto/rand.Read never returns an error
 	return &RedisStore{
 		client:       client,
-		ctx:          context.Background(),
 		memberPrefix: hex.EncodeToString(b),
 	}
 }
 
-// Increment adds delta to the counter of the key and returns the new value.
-// The value cannot go below zero. A new counter expires after the expiration duration.
-func (r *RedisStore) Increment(key string, delta int64, expiration time.Duration) (int64, error) {
-	return incrementScript.Run(r.ctx, r.client, []string{key}, delta, milliseconds(expiration)).Int64()
-}
-
-// GetCounter returns the value of the counter of the key, or 0 if it does not exist.
-func (r *RedisStore) GetCounter(key string) (int64, error) {
-	count, err := r.client.Get(r.ctx, key).Int64()
-	if err == redis.Nil {
-		return 0, nil
+// Counter adds delta to the counter of the key if the new value is not more than limit.
+func (r *RedisStore) Counter(ctx context.Context, key string, delta, limit int64, ttl time.Duration) (bool, int64, error) {
+	reply, err := r.run(ctx, counterScript, key, 2, delta, limit, milliseconds(ttl))
+	if err != nil {
+		return false, 0, err
 	}
-	return count, err
+	return replyBool(reply[0]), replyInt(reply[1]), nil
 }
 
-// SlidingWindow adds an entry at now if the window has fewer than limit entries.
-// It returns true if it added the entry.
-func (r *RedisStore) SlidingWindow(key string, now time.Time, window time.Duration, limit int64) (bool, error) {
-	member := fmt.Sprintf("%s-%d", r.memberPrefix, r.seq.Add(1))
-	return runBool(r.ctx, r.client, slidingWindowScript, key,
-		now.UnixMicro(), now.Add(-window).UnixMicro(), limit, member, milliseconds(window))
+// SlidingWindow adds n entries at now if the window has space for them.
+func (r *RedisStore) SlidingWindow(ctx context.Context, key string, now time.Time, window time.Duration, n, limit int64) (Result, error) {
+	member := fmt.Sprintf("%s-%d-", r.memberPrefix, r.seq.Add(1))
+	reply, err := r.run(ctx, slidingWindowScript, key, 4,
+		now.UnixMicro(), now.Add(-window).UnixMicro(), n, limit, milliseconds(window), member)
+	if err != nil {
+		return Result{}, err
+	}
+	retryEntry, err := replyTime(reply[2])
+	if err != nil {
+		return Result{}, err
+	}
+	newest, err := replyTime(reply[3])
+	if err != nil {
+		return Result{}, err
+	}
+	return slidingWindowResult(replyBool(reply[0]), replyInt(reply[1]), newest, retryEntry, now, window, limit), nil
 }
 
 // TokenBucket adds tokens for the time since the last request. Then it
-// removes one token if possible. It returns true if it removed a token.
-func (r *RedisStore) TokenBucket(key string, now time.Time, capacity, refillRate float64) (bool, error) {
-	return runBool(r.ctx, r.client, tokenBucketScript, key,
-		now.UnixMicro(), capacity, refillRate, milliseconds(bucketTTL(capacity, refillRate)))
+// removes n tokens if the bucket has them.
+func (r *RedisStore) TokenBucket(ctx context.Context, key string, now time.Time, n int64, capacity, rate float64) (Result, error) {
+	reply, err := r.run(ctx, tokenBucketScript, key, 2,
+		now.UnixMicro(), n, capacity, rate, milliseconds(bucketTTL(capacity, rate)))
+	if err != nil {
+		return Result{}, err
+	}
+	tokens, err := replyFloat(reply[1])
+	if err != nil {
+		return Result{}, err
+	}
+	return tokenBucketResult(replyBool(reply[0]), tokens, n, capacity, rate), nil
 }
 
 // LeakyBucket removes units for the time since the last request. Then it
-// adds one unit if the bucket has space. It returns true if it added the unit.
-func (r *RedisStore) LeakyBucket(key string, now time.Time, capacity int64, leakRate float64) (bool, error) {
-	return runBool(r.ctx, r.client, leakyBucketScript, key,
-		now.UnixMicro(), capacity, leakRate, milliseconds(bucketTTL(float64(capacity), leakRate)))
+// adds n units if the bucket has space for them.
+func (r *RedisStore) LeakyBucket(ctx context.Context, key string, now time.Time, n int64, capacity, rate float64) (Result, error) {
+	reply, err := r.run(ctx, leakyBucketScript, key, 2,
+		now.UnixMicro(), n, capacity, rate, milliseconds(bucketTTL(capacity, rate)))
+	if err != nil {
+		return Result{}, err
+	}
+	level, err := replyFloat(reply[1])
+	if err != nil {
+		return Result{}, err
+	}
+	return leakyBucketResult(replyBool(reply[0]), level, n, capacity, rate), nil
 }
 
-// runBool runs a script that returns 1 (allowed) or 0 (denied).
-func runBool(ctx context.Context, client *redis.Client, script *redis.Script, key string, args ...interface{}) (bool, error) {
-	result, err := script.Run(ctx, client, []string{key}, args...).Int64()
+// run runs a script on one key and checks that the reply has size elements.
+func (r *RedisStore) run(ctx context.Context, script *redis.Script, key string, size int, args ...any) ([]any, error) {
+	reply, err := script.Run(ctx, r.client, []string{key}, args...).Slice()
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	return result == 1, nil
+	if len(reply) != size {
+		return nil, fmt.Errorf("throttlex: unexpected script reply %v", reply)
+	}
+	return reply, nil
+}
+
+// replyBool converts a script reply of 1 or 0 to a bool.
+func replyBool(v any) bool {
+	return replyInt(v) == 1
+}
+
+// replyInt converts an integer script reply to an int64.
+func replyInt(v any) int64 {
+	i, _ := v.(int64)
+	return i
+}
+
+// replyFloat converts a script reply that contains a number as a string to a float64.
+func replyFloat(v any) (float64, error) {
+	s, _ := v.(string)
+	return strconv.ParseFloat(s, 64)
+}
+
+// replyTime converts a script reply that contains a time in microseconds to a time.
+// An empty string becomes the zero time.
+func replyTime(v any) (time.Time, error) {
+	s, _ := v.(string)
+	if s == "" {
+		return time.Time{}, nil
+	}
+	us, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return time.UnixMicro(int64(us)), nil
 }
 
 // milliseconds converts d to whole milliseconds, rounding up to at least 1,
