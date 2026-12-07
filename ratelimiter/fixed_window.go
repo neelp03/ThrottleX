@@ -8,7 +8,13 @@ import (
 	"github.com/neelp03/throttlex/store"
 )
 
-// FixedWindowLimiter implements the fixed window rate limiting algorithm.
+// FixedWindowLimiter divides time into windows of the same length.
+// It permits a maximum number of requests for each key in each window.
+// When a new window starts, the count goes back to zero.
+//
+// A client can make up to two times the limit in a short period: at the end
+// of one window and at the start of the next window. If this is a problem,
+// use a SlidingWindowLimiter.
 type FixedWindowLimiter struct {
 	store  store.Store   // Storage backend to keep track of request counts
 	limit  int           // Maximum number of requests allowed in the window
@@ -16,7 +22,8 @@ type FixedWindowLimiter struct {
 	now    clock
 }
 
-// NewFixedWindowLimiter creates a new instance of FixedWindowLimiter.
+// NewFixedWindowLimiter makes a FixedWindowLimiter. It permits limit requests
+// in each window. The window can be shorter than one second.
 func NewFixedWindowLimiter(store store.Store, limit int, window time.Duration) (*FixedWindowLimiter, error) {
 	if limit <= 0 {
 		return nil, errors.New("limit must be greater than zero")
@@ -36,7 +43,8 @@ func NewFixedWindowLimiter(store store.Store, limit int, window time.Duration) (
 	}, nil
 }
 
-// Allow checks whether a request associated with the given key is allowed under the rate limit.
+// Allow records a request for the key. It returns true if the request is
+// in the limit for the current window.
 func (l *FixedWindowLimiter) Allow(key string) (bool, error) {
 	// Input validation
 	if err := validateKey(key); err != nil {

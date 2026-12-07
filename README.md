@@ -1,4 +1,4 @@
-# ThrottleX: Scalable Rate Limiting for Go APIs
+# ThrottleX: Rate Limiting for Go
 
 [![CI](https://github.com/neelp03/throttlex/actions/workflows/ci.yml/badge.svg)](https://github.com/neelp03/throttlex/actions/workflows/ci.yml)
 [![Coverage Status](https://codecov.io/gh/neelp03/throttlex/branch/main/graph/badge.svg)](https://codecov.io/gh/neelp03/throttlex)
@@ -8,48 +8,45 @@
 
 ---
 
-## **Overview**
+## Overview
 
-ThrottleX is a flexible rate-limiting library for Go. It offers several rate-limiting algorithms and a concurrency limiter, backed by an in-memory store for a single process or Redis for limits shared across many instances.
+ThrottleX is a rate-limiting library for Go. A rate limiter controls how many requests a client can make. Use it to protect your API from abuse and overload.
 
-For more detailed setup instructions and examples, visit the **[ThrottleX Wiki](https://github.com/neelp03/ThrottleX/wiki)**.
-
----
-
-## **Key Features**
-
-- **Rate Limiting Algorithms**:
-  - Fixed Window
-  - Sliding Window
-  - Token Bucket
-  - Leaky Bucket
-- **Concurrency Limiter**: caps the number of in-flight requests per key.
-
-- **Multiple Storage Options**:
-  - In-Memory Store, for a single process
-  - Redis Store, for limits shared across instances. Every operation runs as a single atomic Lua script, so instances never race each other.
-
-- **Lightweight**:
-  - Limiters and the in-memory store start no background goroutines.
-  - Any key up to 256 bytes works, including IPv4/IPv6 addresses, emails and API keys.
+ThrottleX has four rate-limiting algorithms and one concurrency limiter. It keeps its data in memory for one process. It can also keep its data in Redis. Then many processes share the same limits.
 
 ---
 
-## **Installation**
+## Features
 
-Install ThrottleX via `go get`:
+- **Five limiters**:
+  - Fixed window
+  - Sliding window
+  - Token bucket
+  - Leaky bucket
+  - Concurrency limiter
+- **Two stores**:
+  - The memory store, for one process.
+  - The Redis store, for many processes. Each operation is one atomic Lua script. Two processes cannot both use the last unit of a limit.
+- **Flexible keys**: A key can be a user ID, an API key, an email address, or an IPv4 or IPv6 address.
+- **No background goroutines**: The limiters and the memory store do not start goroutines.
+
+---
+
+## Installation
+
+Run this command in your Go module:
 
 ```bash
-go get -u github.com/neelp03/throttlex
+go get github.com/neelp03/throttlex
 ```
 
-See the **[Installation and Setup Wiki Page](https://github.com/neelp03/ThrottleX/wiki/Installation-and-Setup)** for complete instructions.
+ThrottleX needs Go 1.24 or later.
 
 ---
 
-## **Usage**
+## Quick Start
 
-### Example Initialization
+This example permits bursts of 10 requests for each client. After a burst, it permits 5 requests each second.
 
 ```go
 package main
@@ -66,10 +63,10 @@ func main() {
     redisClient := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
     redisStore := store.NewRedisStore(redisClient)
 
-    // Allow bursts of up to 10 requests, refilling 5 tokens per second
+    // Capacity: 10 tokens. Refill rate: 5 tokens each second.
     limiter, err := ratelimiter.NewTokenBucketLimiter(redisStore, 10, 5)
     if err != nil {
-        log.Fatalf("Failed to initialize rate limiter: %v", err)
+        log.Fatalf("Cannot make the rate limiter: %v", err)
     }
 
     allowed, err := limiter.Allow("client-id")
@@ -77,85 +74,59 @@ func main() {
         log.Printf("Rate limiter error: %v", err)
     }
     if allowed {
-        // Process request
+        // Do the request.
     }
 }
 ```
 
-Use `store.NewMemoryStore()` instead of Redis for a single process. When several instances share a Redis, keep their clocks in sync (e.g. with NTP), since limiters use the local clock.
+For one process, use `store.NewMemoryStore()` instead of the Redis store.
 
-For more example integrations, visit the **[Examples Wiki Page](https://github.com/neelp03/ThrottleX/wiki/ThrottleX-Examples)**.
-
----
-
-## **Rate Limiting Algorithms**
-
-ThrottleX offers the following algorithms to adapt to various rate-limiting needs:
-
-- **Fixed Window Limiter**: Limits requests within set time frames.
-- **Sliding Window Limiter**: Smoothes out request patterns over sliding intervals.
-- **Token Bucket Limiter**: Allows bursts while limiting sustained traffic.
-- **Leaky Bucket Limiter**: Lets requests through at a steady rate, absorbing bursts up to the bucket's capacity.
-- **Concurrency Limiter**: Limits how many requests per key are in progress at once. Call `Release` when each request finishes.
-
-For detailed information, see the **[Rate Limiting Algorithms Wiki Page](https://github.com/neelp03/ThrottleX/wiki/Rate-Limiting-Algorithms-in-ThrottleX)**.
+> **NOTE:** The limiters get the time from the clock of the local computer. If many computers use the same Redis server, keep their clocks synchronized. For example, use NTP.
 
 ---
 
-## **Changelog**
+## Select a Limiter
 
-Changes between releases are documented in the `CHANGELOG.md` file. View the **[Changelog](https://github.com/neelp03/ThrottleX/blob/main/CHANGELOG.md)** for a detailed list of updates and bug fixes.
+| Limiter | Use it to | Bursts |
+|---|---|---|
+| Fixed window | Count requests in fixed periods, for example 100 requests each minute. | Up to 2 times the limit at a window boundary. |
+| Sliding window | Count requests in any period of the window length. | No. |
+| Token bucket | Permit short bursts and control the average rate. | Up to the capacity. |
+| Leaky bucket | Keep requests at a steady rate. | Up to the capacity. |
+| Concurrency | Limit the number of requests in progress at the same time. | Not applicable. |
 
----
-
-## **Contributing**
-
-To contribute:
-
-1. **Fork the Repository**.
-2. **Clone Your Fork**:
-
-   ```bash
-   git clone https://github.com/your-username/throttlex.git
-   cd throttlex
-   ```
-
-3. **Create a Branch**:
-
-   ```bash
-   git checkout -b feature/your-feature-name
-   ```
-
-4. **Make Changes and Run Tests**:
-
-   ```bash
-   go test -race -v ./...
-   ```
-
-5. **Commit and Push**:
-
-   ```bash
-   git add .
-   git commit -m "Add your feature"
-   git push origin feature/your-feature-name
-   ```
-
-6. **Create a Pull Request** on the `main` branch.
+For more information, read [Rate-Limiting Algorithms](docs/algorithms.md).
 
 ---
 
-## **License**
+## Documentation
 
-This project is licensed under the Apache 2.0 License - see the [LICENSE](LICENSE) file for details.
-
----
-
-## **Acknowledgments**
-
-ThrottleX was created to address the need for flexible, high-performance rate limiting in Go applications. Special thanks to the Go community for their guidance and contributions.
+- [Getting Started](docs/getting-started.md): Install ThrottleX and make your first limiter.
+- [Rate-Limiting Algorithms](docs/algorithms.md): Learn how each limiter works and when to use it.
+- [Examples](docs/examples.md): Add rate limits to an HTTP server and a gRPC server.
+- [Architecture](docs/architecture.md): Learn how the stores keep the limits correct.
+- [API Reference](https://pkg.go.dev/github.com/neelp03/throttlex): Read the documentation for each type and function.
 
 ---
 
-## **Contact**
+## Changelog
 
-For questions or support, please open an issue on the **[GitHub repository](https://github.com/neelp03/throttlex/issues)**.
+The [changelog](CHANGELOG.md) shows the changes in each release.
+
+---
+
+## Contributing
+
+We welcome contributions. Read the [contributing guide](CONTRIBUTING.md) before you start.
+
+---
+
+## License
+
+ThrottleX has the Apache 2.0 License. For the full text, read the [LICENSE](LICENSE) file.
+
+---
+
+## Contact
+
+For questions and bug reports, open an issue on [GitHub](https://github.com/neelp03/throttlex/issues).

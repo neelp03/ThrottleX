@@ -1,37 +1,28 @@
-# Pull Request Template
+## Description
 
-## **Description**
+Tell what this change does and why.
 
-Please include a summary of the changes and the related issue. Provide context and motivation behind this change.
+Closes # (issue)
 
-Fixes # (issue)
+## Type of Change
 
-## **Type of Change**
+Select all types that apply.
 
-Please delete options that are not relevant.
+- [ ] Bug fix. Existing code continues to work.
+- [ ] New feature. Existing code continues to work.
+- [ ] Refactoring. The behavior does not change.
+- [ ] Breaking change. Existing code must change.
+- [ ] Documentation.
+- [ ] Maintenance, for example a dependency update.
 
-- [ ] 🐛 Bug fix (non-breaking change which fixes an issue)
-- [ ] 🚀 New feature (non-breaking change which adds functionality)
-- [ ] 🔨 Refactoring (non-breaking change which improves code readability or structure)
-- [ ] 💔 Breaking change (fix or feature that would cause existing functionality to not work as expected)
-- [ ] 📖 Documentation update
-- [ ] 🧹 Chore (maintenance, dependencies, etc.)
+## Checklist
 
-## **Checklist**
+- [ ] I ran `go test -race ./...`. All tests pass.
+- [ ] I ran `golangci-lint run ./...`. It shows no issues.
+- [ ] I added tests for my change. For a bug fix, the new test fails without the fix.
+- [ ] I updated the documentation. It follows the rules in [CONTRIBUTING.md](../CONTRIBUTING.md#documentation-rules).
+- [ ] I added a line to the `Unreleased` section of [CHANGELOG.md](../CHANGELOG.md), if users see the change.
 
-- [ ] My code follows the style guidelines of this project.
-- [ ] I have performed a self-review of my code.
-- [ ] I have commented my code, particularly in hard-to-understand areas.
-- [ ] I have made corresponding changes to the documentation.
-- [ ] I have added tests that prove my fix is effective or that my feature works.
-- [ ] New and existing unit tests pass locally with my changes.
-- [ ] I have checked my code and corrected any misspellings.
-- [ ] Any dependent changes have been merged and published in downstream modules.
+## Other Information
 
-## **Screenshots (if applicable)**
-
-If your changes involve UI modifications, please include screenshots to help reviewers understand the changes.
-
-## **Additional Information**
-
-Please provide any additional information or context for the reviewers.
+Give other information that can help the reviewers.

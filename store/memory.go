@@ -6,13 +6,14 @@ import (
 	"time"
 )
 
-// sweepInterval is how often a MemoryStore scans for and removes expired entries.
+// sweepInterval is the time between two scans for expired entries.
 const sweepInterval = time.Minute
 
-// MemoryStore is an in-memory implementation of the Store interface.
+// MemoryStore is a Store that keeps its data in the memory of the process.
+// Use it when only one process does rate limiting.
 //
-// Expired entries are removed lazily: on access, and by a periodic sweep that
-// runs as part of normal operations. MemoryStore starts no goroutines.
+// MemoryStore does not start goroutines. It removes expired data during
+// normal operations. It is safe for concurrent use.
 type MemoryStore struct {
 	mu             sync.Mutex
 	counters       expiringMap[int64]
@@ -31,7 +32,7 @@ type leakyBucketState struct {
 	lastLeak time.Time
 }
 
-// NewMemoryStore initializes a new MemoryStore.
+// NewMemoryStore makes an empty MemoryStore.
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
 		counters:       newExpiringMap[int64](),
@@ -41,8 +42,8 @@ func NewMemoryStore() *MemoryStore {
 	}
 }
 
-// Increment increments the counter by delta, never going below zero.
-// A new or expired counter is set to expire after the given duration.
+// Increment adds delta to the counter of the key and returns the new value.
+// The value cannot go below zero. A new counter expires after the expiration duration.
 func (s *MemoryStore) Increment(key string, delta int64, expiration time.Duration) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -57,7 +58,7 @@ func (s *MemoryStore) Increment(key string, delta int64, expiration time.Duratio
 	return count, nil
 }
 
-// GetCounter retrieves the current value of the counter.
+// GetCounter returns the value of the counter of the key, or 0 if it does not exist.
 func (s *MemoryStore) GetCounter(key string) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -66,7 +67,8 @@ func (s *MemoryStore) GetCounter(key string) (int64, error) {
 	return count, nil
 }
 
-// SlidingWindow records a request at now if fewer than limit requests were recorded in (now-window, now].
+// SlidingWindow adds an entry at now if the window has fewer than limit entries.
+// It returns true if it added the entry.
 func (s *MemoryStore) SlidingWindow(key string, now time.Time, window time.Duration, limit int64) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -90,7 +92,8 @@ func (s *MemoryStore) SlidingWindow(key string, now time.Time, window time.Durat
 	return true, nil
 }
 
-// TokenBucket refills the bucket based on elapsed time and takes one token if available.
+// TokenBucket adds tokens for the time since the last request. Then it
+// removes one token if possible. It returns true if it removed a token.
 func (s *MemoryStore) TokenBucket(key string, now time.Time, capacity, refillRate float64) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -114,7 +117,8 @@ func (s *MemoryStore) TokenBucket(key string, now time.Time, capacity, refillRat
 	return allowed, nil
 }
 
-// LeakyBucket drains the bucket based on elapsed time and adds one request if there is room.
+// LeakyBucket removes units for the time since the last request. Then it
+// adds one unit if the bucket has space. It returns true if it added the unit.
 func (s *MemoryStore) LeakyBucket(key string, now time.Time, capacity int64, leakRate float64) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

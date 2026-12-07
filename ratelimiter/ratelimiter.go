@@ -7,13 +7,15 @@ import (
 	"github.com/neelp03/throttlex/store"
 )
 
-// RateLimiter is an interface that defines the contract for rate limiting algorithms.
+// RateLimiter is the interface that all rate limiters implement.
 type RateLimiter interface {
-	// Allow checks if a request associated with the given key is allowed to proceed.
+	// Allow records a request for the key. It returns true if the request
+	// is in the limit. It returns an error if the key is not valid or if
+	// the store has a problem.
 	Allow(key string) (bool, error)
 }
 
-// PolicyType represents the type of rate-limiting policy.
+// PolicyType identifies a type of rate limiter. Use it with NewRateLimiter.
 type PolicyType string
 
 const (
@@ -24,19 +26,21 @@ const (
 	ConcurrencyPolicy   PolicyType = "Concurrency"
 )
 
-// LimiterConfig holds configuration for a rate limiter.
+// LimiterConfig contains the settings for NewRateLimiter.
+// Each policy uses only some of the fields.
 type LimiterConfig struct {
-	Policy      PolicyType
-	Store       store.Store
-	Limit       int           // General limit parameter
-	Interval    time.Duration // General interval parameter
-	Capacity    float64       // For TokenBucket and LeakyBucket
-	RefillRate  float64       // For TokenBucket
-	LeakRate    float64       // For LeakyBucket
-	Concurrency int64         // For ConcurrencyLimiter
+	Policy      PolicyType    // The type of rate limiter. All policies use it.
+	Store       store.Store   // The store for the limiter data. All policies use it.
+	Limit       int           // The maximum number of requests in a window. FixedWindow and SlidingWindow use it.
+	Interval    time.Duration // The length of a window. FixedWindow and SlidingWindow use it.
+	Capacity    float64       // The size of the bucket. TokenBucket and LeakyBucket use it.
+	RefillRate  float64       // The number of tokens added each second. TokenBucket uses it.
+	LeakRate    float64       // The number of requests that leak out each second. LeakyBucket uses it.
+	Concurrency int64         // The maximum number of requests in progress. Concurrency uses it.
 }
 
-// NewRateLimiter is a factory function that creates a RateLimiter based on the specified policy.
+// NewRateLimiter makes a rate limiter of the type that config.Policy identifies.
+// It returns an error if the policy is unknown or if a setting is not valid.
 func NewRateLimiter(config LimiterConfig) (RateLimiter, error) {
 	switch config.Policy {
 	case FixedWindowPolicy:

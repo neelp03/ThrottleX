@@ -93,10 +93,13 @@ redis.call('PEXPIRE', KEYS[1], ARGV[4])
 return allowed
 `)
 
-// RedisStore is a Redis-based implementation of the Store interface.
+// RedisStore is a Store that keeps its data in Redis. Many processes can use
+// the same Redis server. Together, they cannot go above a limit.
 //
-// Limiters using a RedisStore compute time from the local clock, so the clocks
-// of instances sharing one Redis should be kept in sync (e.g. with NTP).
+// Each operation is one Lua script, so each operation is atomic.
+// The rate limiters get the time from the clock of the local computer.
+// Keep the clocks of all computers that use the same Redis synchronized,
+// for example with NTP.
 type RedisStore struct {
 	client *redis.Client
 	ctx    context.Context
@@ -107,7 +110,7 @@ type RedisStore struct {
 	seq          atomic.Uint64
 }
 
-// NewRedisStore creates a new RedisStore with the given Redis client.
+// NewRedisStore makes a RedisStore that uses the client.
 func NewRedisStore(client *redis.Client) *RedisStore {
 	b := make([]byte, 8)
 	_, _ = rand.Read(b) // crypto/rand.Read never returns an error
@@ -118,12 +121,13 @@ func NewRedisStore(client *redis.Client) *RedisStore {
 	}
 }
 
-// Increment increments the counter for the given key by delta in Redis.
+// Increment adds delta to the counter of the key and returns the new value.
+// The value cannot go below zero. A new counter expires after the expiration duration.
 func (r *RedisStore) Increment(key string, delta int64, expiration time.Duration) (int64, error) {
 	return incrementScript.Run(r.ctx, r.client, []string{key}, delta, milliseconds(expiration)).Int64()
 }
 
-// GetCounter retrieves the current value of the counter.
+// GetCounter returns the value of the counter of the key, or 0 if it does not exist.
 func (r *RedisStore) GetCounter(key string) (int64, error) {
 	count, err := r.client.Get(r.ctx, key).Int64()
 	if err == redis.Nil {
@@ -132,20 +136,23 @@ func (r *RedisStore) GetCounter(key string) (int64, error) {
 	return count, err
 }
 
-// SlidingWindow records a request at now if fewer than limit requests were recorded in (now-window, now].
+// SlidingWindow adds an entry at now if the window has fewer than limit entries.
+// It returns true if it added the entry.
 func (r *RedisStore) SlidingWindow(key string, now time.Time, window time.Duration, limit int64) (bool, error) {
 	member := fmt.Sprintf("%s-%d", r.memberPrefix, r.seq.Add(1))
 	return runBool(r.ctx, r.client, slidingWindowScript, key,
 		now.UnixMicro(), now.Add(-window).UnixMicro(), limit, member, milliseconds(window))
 }
 
-// TokenBucket refills the bucket based on elapsed time and takes one token if available.
+// TokenBucket adds tokens for the time since the last request. Then it
+// removes one token if possible. It returns true if it removed a token.
 func (r *RedisStore) TokenBucket(key string, now time.Time, capacity, refillRate float64) (bool, error) {
 	return runBool(r.ctx, r.client, tokenBucketScript, key,
 		now.UnixMicro(), capacity, refillRate, milliseconds(bucketTTL(capacity, refillRate)))
 }
 
-// LeakyBucket drains the bucket based on elapsed time and adds one request if there is room.
+// LeakyBucket removes units for the time since the last request. Then it
+// adds one unit if the bucket has space. It returns true if it added the unit.
 func (r *RedisStore) LeakyBucket(key string, now time.Time, capacity int64, leakRate float64) (bool, error) {
 	return runBool(r.ctx, r.client, leakyBucketScript, key,
 		now.UnixMicro(), capacity, leakRate, milliseconds(bucketTTL(float64(capacity), leakRate)))

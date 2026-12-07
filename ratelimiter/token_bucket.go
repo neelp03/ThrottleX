@@ -7,8 +7,12 @@ import (
 	"github.com/neelp03/throttlex/store"
 )
 
-// TokenBucketLimiter implements the token bucket rate-limiting algorithm.
-// It allows a certain burst of requests and refills tokens at a steady rate.
+// TokenBucketLimiter gives each key a bucket of tokens. Each request uses one
+// token. Tokens go back into the bucket at a constant rate. The bucket cannot
+// hold more tokens than its capacity.
+//
+// A client can make a burst of requests up to the capacity. After the burst,
+// the client can make requests only at the refill rate.
 type TokenBucketLimiter struct {
 	store      store.Store // Storage backend to keep track of token bucket states
 	capacity   float64     // Maximum number of tokens in the bucket (burst capacity)
@@ -16,15 +20,11 @@ type TokenBucketLimiter struct {
 	now        clock
 }
 
-// NewTokenBucketLimiter creates a new instance of TokenBucketLimiter.
+// NewTokenBucketLimiter makes a TokenBucketLimiter.
 //
-// Parameters:
-//   - store: Storage backend implementing the store.Store interface (e.g., RedisStore, MemoryStore)
-//   - capacity: Maximum number of tokens in the bucket (burst capacity)
-//   - refillRate: The rate at which tokens are added to the bucket (tokens per second)
-//
-// Returns:
-//   - A pointer to a TokenBucketLimiter instance
+// The capacity is the maximum number of tokens in a bucket. This is the
+// largest burst of requests. The refillRate is the number of tokens added
+// to the bucket each second. A new bucket is full.
 func NewTokenBucketLimiter(store store.Store, capacity, refillRate float64) (*TokenBucketLimiter, error) {
 	if capacity <= 0 {
 		return nil, errors.New("capacity must be greater than zero")
@@ -44,15 +44,8 @@ func NewTokenBucketLimiter(store store.Store, capacity, refillRate float64) (*To
 	}, nil
 }
 
-// Allow checks whether a request associated with the given key is allowed under the rate limit.
-// It refills tokens based on the elapsed time and consumes a token if available.
-//
-// Parameters:
-//   - key: A unique identifier for the client (e.g., IP address, user ID)
-//
-// Returns:
-//   - allowed: A boolean indicating whether the request is allowed (true) or should be rate-limited (false)
-//   - err: An error if there was a problem accessing the storage backend
+// Allow records a request for the key. If the bucket has a token, Allow
+// removes one token and returns true. If the bucket is empty, Allow returns false.
 func (l *TokenBucketLimiter) Allow(key string) (bool, error) {
 	// Input validation
 	if err := validateKey(key); err != nil {
@@ -61,7 +54,7 @@ func (l *TokenBucketLimiter) Allow(key string) (bool, error) {
 	return l.store.TokenBucket(tokenBucketPrefix+key, l.now(), l.capacity, l.refillRate)
 }
 
-// StopCleanup is a no-op kept for compatibility.
+// StopCleanup does nothing. It is only for compatibility with earlier versions.
 //
-// Deprecated: the limiter no longer runs a background goroutine.
+// Deprecated: The limiter does not start goroutines. Remove calls to this method.
 func (l *TokenBucketLimiter) StopCleanup() {}

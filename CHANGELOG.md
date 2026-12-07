@@ -4,20 +4,24 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 ### Fixed
-- **Goroutine leak**: `MemoryStore` started a goroutine that slept for 24 hours on every token bucket and leaky bucket write. It now starts no goroutines and expires entries lazily.
-- **Leaky bucket**: with a leak rate above 1 request per second, the bucket stopped limiting entirely. Leaking is now tracked continuously.
-- **Fixed window**: windows shorter than one second panicked with a division by zero, and fractional windows (e.g. 1.5s) were truncated to whole seconds.
-- **Redis race conditions**: sliding window, token bucket and leaky bucket did a read, then a write, guarded only by an in-process mutex, so separate instances sharing a Redis could exceed the limit. Each now runs as a single atomic Lua script.
-- **Sliding window**: the in-memory store never removed old timestamps, so memory grew with every request. On Redis, two requests in the same instant were counted once.
-- **Key collisions**: limiters now namespace their keys (`throttlex:<type>:`), so different limiters can share a store and a client key.
-- **Sub-second Redis TTLs** were rounded down to `EXPIRE 0`, deleting keys immediately. TTLs are now set in milliseconds.
-- **Counters** could go negative, or lose their expiration when clamped to zero.
+- **Goroutine leak**: The memory store started one goroutine for each token bucket and leaky bucket request. Each goroutine stayed for 24 hours. Now the memory store does not start goroutines.
+- **Leaky bucket**: When the leak rate was more than 1 request each second, the limiter permitted all requests. Now the limit is correct for all leak rates.
+- **Fixed window**: A window shorter than one second caused a panic. A window of 1.5 seconds became 1 second. Now all window lengths are correct.
+- **Redis race conditions**: The sliding window, token bucket and leaky bucket read the data and then wrote it in two steps. Many processes could go above the limit. Now each operation is one atomic Lua script.
+- **Sliding window memory**: The memory store did not remove old entries. Its memory increased with each request. Now it removes old entries.
+- **Sliding window on Redis**: Two requests at the same time counted as one request. Now each request counts.
+- **Key collisions**: Different limiter types used the same store key for the same client key. Now each limiter type adds its own prefix, for example `throttlex:tb:`.
+- **Short Redis expiration**: An expiration shorter than one second became `EXPIRE 0`. Redis then removed the key immediately. Now Redis gets the expiration in milliseconds.
+- **Counters**: A counter could go below zero. Now the minimum value is zero.
 
 ### Changed
-- **Keys**: any key up to 256 bytes without control characters is accepted, including IPv6 addresses and emails.
-- **`store.Store` interface**: the per-algorithm get/set methods were replaced with atomic `SlidingWindow`, `TokenBucket` and `LeakyBucket` operations. `TokenBucketState` and `LeakyBucketState` were removed. Custom store implementations must be updated.
-- **`StopCleanup`** is deprecated and does nothing; limiters no longer run background goroutines.
-- **Tests** no longer need a running Redis: they use an in-process miniredis unless `REDIS_ADDR` is set. Time-based tests use a fake clock and run in seconds.
+- **Keys**: A key can now contain any characters except control characters. Thus, you can use IPv6 addresses and email addresses as keys. The maximum length is 256 bytes.
+- **`store.Store` interface**: The get and set methods for each algorithm are replaced by the atomic methods `SlidingWindow`, `TokenBucket` and `LeakyBucket`. The types `TokenBucketState` and `LeakyBucketState` are removed. If you wrote your own store, update it.
+- **`StopCleanup`**: This method does nothing now. The limiters do not start goroutines. Remove calls to this method.
+- **Tests**: The tests do not need a Redis server. They use miniredis if `REDIS_ADDR` is not set. The limiter tests use a fake clock, so they run in seconds.
+
+### Added
+- **Documentation**: The `docs` directory contains a getting started guide, the algorithms, examples and the architecture. All documentation uses ASD-STE100 Simplified Technical English.
 
 ## [v1.0.0-rc2] - 2024-10-30
 ### Added

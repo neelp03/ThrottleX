@@ -1,36 +1,23 @@
-# Update to Contribution Guidelines
+## Description
 
-## **Description**
+Tell which parts of the contribution guidelines this change affects.
 
-This PR proposes changes to the contribution guidelines. Please provide a detailed description of the changes and the reasons behind them.
+## Reason
 
-## **Justification**
+- Tell why this change is necessary.
+- Tell which problem it solves for contributors.
 
-- Why are these changes necessary?
-- How do they improve the contribution process?
-- Are there any issues or problems that these changes address?
+## Checklist
 
-## **Checklist**
+- [ ] I read the current [CONTRIBUTING.md](../../CONTRIBUTING.md).
+- [ ] The new text follows the [documentation rules](../../CONTRIBUTING.md#documentation-rules).
+- [ ] I checked the spelling and grammar.
 
-- [ ] I have read the existing [CONTRIBUTING.md](../CONTRIBUTING.md).
-- [ ] The proposed changes are clear and easy to understand.
-- [ ] I have checked for spelling and grammatical errors.
-- [ ] The changes align with the project's [Code of Conduct](../CODE_OF_CONDUCT.md).
-- [ ] I have discussed these changes with the maintainers (if applicable).
+## Effect
 
-## **Impact**
+- Tell how this change affects current contributors.
+- Tell which other documents or processes must change.
 
-- Does this change affect existing contributors?
-- Will this require updates to other documentation or processes?
+## Other Information
 
-## **Additional Notes**
-
-Provide any additional context, references, or resources that may be helpful for reviewers.
-
----
-
-**Reviewer Checklist:**
-
-- [ ] The changes are appropriate and beneficial.
-- [ ] The language is clear and professional.
-- [ ] There are no conflicts with existing guidelines.
+Give other information that can help the reviewers.
