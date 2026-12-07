@@ -62,13 +62,14 @@ To test the server:
 
 ## HTTP Server with Redis
 
-This program is ready for many instances. It uses these features:
+This program is ready for many instances behind a load balancer. It uses these features:
 
 - A Redis store, so that all instances share the same limits.
-- A deny cache, to decrease the load on Redis when clients send too many requests.
+- Short timeouts on the Redis client, and a circuit breaker. If Redis stops, requests do not wait.
 - Fail open, so that the server continues to work if Redis stops.
+- A deny cache, to decrease the load on Redis when clients send too many requests.
 - An observer, to log the errors of Redis.
-- The API key of the client as the key.
+- The client address from `X-Forwarded-For`, behind proxies in the private network.
 
 ```go
 package main
@@ -77,7 +78,9 @@ import (
     "context"
     "log"
     "net/http"
+    "time"
 
+    "github.com/neelp03/throttlex/v2/clientip"
     "github.com/neelp03/throttlex/v2/httplimit"
     "github.com/neelp03/throttlex/v2/ratelimiter"
     "github.com/neelp03/throttlex/v2/store"
@@ -85,8 +88,17 @@ import (
 )
 
 func main() {
-    redisClient := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
-    limitStore := store.NewDenyCache(store.NewRedisStore(redisClient))
+    redisClient := redis.NewClient(&redis.Options{
+        Addr:                  "localhost:6379",
+        DialTimeout:           200 * time.Millisecond,
+        ReadTimeout:           100 * time.Millisecond,
+        WriteTimeout:          100 * time.Millisecond,
+        PoolTimeout:           100 * time.Millisecond,
+        MaxRetries:            1,
+        ContextTimeoutEnabled: true,
+    })
+    guarded := store.NewCircuitBreaker(store.NewRedisStore(redisClient), store.BreakerConfig{})
+    limitStore := store.NewDenyCache(guarded)
 
     logStoreErrors := func(ctx context.Context, e ratelimiter.Event) {
         if e.Err != nil {
@@ -94,7 +106,7 @@ func main() {
         }
     }
 
-    // Each API key: bursts of 20 requests, then 10 requests each second
+    // Each client: bursts of 20 requests, then 10 requests each second
     limiter, err := ratelimiter.NewGCRA(limitStore, 20, 10,
         ratelimiter.WithPrefix("api"),
         ratelimiter.WithFailOpen(),
@@ -109,7 +121,8 @@ func main() {
         _, _ = w.Write([]byte("Hello, World!\n"))
     })
 
-    middleware := httplimit.New(limiter, httplimit.WithKeyFunc(httplimit.KeyByHeader("X-API-Key")))
+    middleware := httplimit.New(limiter,
+        httplimit.WithKeyFunc(httplimit.KeyByForwardedFor(clientip.PrivateNetworks())))
     log.Println("The server listens on http://localhost:8080")
     log.Fatal(http.ListenAndServe(":8080", middleware.Handler(mux)))
 }
@@ -119,7 +132,7 @@ func main() {
 
 ## Concurrency Limit for an HTTP Server
 
-This program permits 5 requests in progress for each client. A slow handler shows the effect. The middleware releases each slot when the handler is complete, also if the client closes the connection.
+This program permits 5 requests in progress for each client. A slow handler shows the effect. The middleware gets a lease for each request, and releases it when the handler is complete, also if the client closes the connection. If the process stops, the leases expire after one minute.
 
 ```go
 package main

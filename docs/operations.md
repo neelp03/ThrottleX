@@ -2,11 +2,47 @@
 
 This page tells how to run ThrottleX in production.
 
+- [Configure the Redis Client](#configure-the-redis-client)
 - [Fail Open](#fail-open)
 - [Decrease the Load on Redis](#decrease-the-load-on-redis)
+- [Limit the Memory](#limit-the-memory)
 - [Monitor the Limiters](#monitor-the-limiters)
 - [Metrics with OpenTelemetry](#metrics-with-opentelemetry)
 - [Time](#time)
+
+---
+
+## Configure the Redis Client
+
+The default settings of go-redis are not good for a rate limiter. When Redis does not reply, for example during a network problem, one operation can take 25 seconds. The client also ignores the deadline of the context.
+
+Use short timeouts, and make the client use the deadline of the context:
+
+```go
+redisClient := redis.NewClient(&redis.Options{
+    Addr:                  "localhost:6379",
+    DialTimeout:           200 * time.Millisecond,
+    ReadTimeout:           100 * time.Millisecond,
+    WriteTimeout:          100 * time.Millisecond,
+    PoolTimeout:           100 * time.Millisecond,
+    MaxRetries:            1,
+    ContextTimeoutEnabled: true,
+})
+```
+
+Then put a circuit breaker in front of the store:
+
+```go
+guardedStore := store.NewCircuitBreaker(store.NewRedisStore(redisClient), store.BreakerConfig{
+    Timeout:  100 * time.Millisecond, // The maximum time of one operation
+    Failures: 5,                      // Failures in a row that open the circuit
+    Cooldown: 5 * time.Second,        // The time that the circuit stays open
+})
+```
+
+The circuit breaker stops each operation after `Timeout`, also if the client does not stop. After `Failures` failures in a row, the circuit opens. For `Cooldown`, all operations fail immediately with `store.ErrCircuitOpen`. Then one operation tests the store. If it succeeds, the circuit closes. These values are the defaults.
+
+Use one circuit breaker for each Redis store, and share it between the limiters that use the store.
 
 ---
 
@@ -25,7 +61,11 @@ To fail open, use the option `WithFailOpen`:
 limiter, err := ratelimiter.NewTokenBucket(redisStore, 10, 5, ratelimiter.WithFailOpen())
 ```
 
-When the store has a problem, the limiter then returns a result with `Allowed` set to `true` and no error. The limiter cannot know the remaining units, so it sets `Remaining` to `Limit` minus `n`.
+When the store has a problem, the limiter then returns a result with `Allowed` and `FailedOpen` set to `true`, and no error. The limiter cannot know the remaining units, so it sets `Remaining` to `Limit` minus `n`. Do not send this value to clients. The middleware does not send rate-limit headers for these results.
+
+> **WARNING:** `WithFailOpen` alone does not make your service fast when Redis does not reply. Each request still waits for Redis. Always use it with a circuit breaker. Read [Configure the Redis Client](#configure-the-redis-client).
+
+With a circuit breaker and `WithFailOpen`, a Redis server that does not reply makes only the first requests wait for the timeout. In a test with 1000 requests to a Redis address that does not reply, the slowest request took 101 ms, and all requests together took 505 ms. Without the circuit breaker, each request took 25 seconds.
 
 The limiter still returns these errors:
 
@@ -53,10 +93,35 @@ The deny cache has these limits:
 
 - It keeps only rejections. Each permitted request goes to Redis.
 - It applies only to the same key and the same `n`.
-- It has no effect on the fixed window and concurrency limiters. A concurrency limiter can make a slot free at any time, so a rejection cannot be kept.
+- It has no effect on the concurrency limiter. A lease can become free at any time, so a rejection cannot be kept.
 - In a kept rejection, `RetryAfter` and `ResetAfter` can be shorter than the values in Redis, because other processes can use units after the rejection.
+- When another process gives back units, for example with `ratelimiter.All` or `Refund`, a request can succeed in Redis before `RetryAfter`. The deny cache then rejects it until `RetryAfter` ends. The deny cache never permits a request that Redis rejects.
+
+The deny cache keeps at most 1,000,000 rejections. To change this value, use `store.WithMaxKeys`.
+
+Put the deny cache in front of the circuit breaker:
+
+```go
+limitStore := store.NewDenyCache(store.NewCircuitBreaker(store.NewRedisStore(redisClient), store.BreakerConfig{}))
+```
 
 Use one deny cache for each process. Do not share a deny cache between processes.
+
+---
+
+## Limit the Memory
+
+The memory store and the deny cache keep data for each key. A client can send requests with many different keys, for example with random API keys before your server checks them. Thus, both have a maximum number of keys. The default is 1,000,000 keys for each limiter type.
+
+When the store is full, it removes the expired keys. If it is still full, it removes the key that expires first in a small random sample. A client whose key is removed starts with a full limit. Thus, set the maximum higher than the number of clients that you expect:
+
+```go
+memoryStore := store.NewMemoryStore(store.WithMaxKeys(5_000_000))
+```
+
+In Redis, the sliding window keeps one entry for each unit in the window. For high limits, use the sliding window counter. It keeps three numbers for each key. Read [Sliding Window Counter](algorithms.md#sliding-window-counter).
+
+> **NOTE:** Check your keys before the limiter when you can. For example, check an API key before you use it as a rate-limit key.
 
 ---
 
@@ -90,7 +155,9 @@ The `Event` contains these fields:
 | `FailedOpen` | `true` if the limiter permitted the request because of `WithFailOpen`. |
 | `Duration` | The time of the store operation. |
 
-The limiter does not call observers for requests with a key or `n` that is not valid.
+The limiter does not call observers for requests with a key or `n` that is not valid, or for `Peek`, `Refund` and `Reset`.
+
+> **CAUTION:** A key is often personal data, for example an email address or an IP address. Do not write keys to logs without a reason. Use `Event.KeyHash()` to see the requests of one key in your logs without the key itself. The hash does not protect a key that is easy to guess, for example an IPv4 address.
 
 > **CAUTION:** The limiter calls the observer in the goroutine of the request. Make sure that the observer is fast. Do not do network calls in an observer.
 

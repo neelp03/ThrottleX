@@ -48,6 +48,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/status"
 
+	"github.com/neelp03/throttlex/v2/clientip"
 	"github.com/neelp03/throttlex/grpclimit/v2"
 	"github.com/neelp03/throttlex/v2/httplimit"
 	"github.com/neelp03/throttlex/otelmetrics/v2"
@@ -64,6 +65,7 @@ var (
 	redisClient = redis.NewClient(&redis.Options{})
 	redisStore  = store.Store(store.NewRedisStore(redisClient))
 	hello       = func(http.ResponseWriter, *http.Request) {}
+	plans       = map[string]string{}
 )
 
 var (
@@ -73,6 +75,7 @@ var (
 	_ = errdetails.RetryInfo{}
 	_ = grpc.NewServer
 	_ = status.Convert
+	_ = clientip.PrivateNetworks
 	_ = grpclimit.KeyByPeerIP
 	_ = httplimit.KeyByIP
 	_ = otelmetrics.NewObserver
@@ -82,6 +85,7 @@ var (
 	_ = memoryStore
 	_ = redisStore
 	_ = hello
+	_ = plans
 )
 `
 

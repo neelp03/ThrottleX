@@ -12,7 +12,7 @@
 ## Why ThrottleX
 
 - **Correct across processes.** Each Redis operation is one atomic Lua script. Two processes cannot both use the last unit of a limit. Fuzz tests check that no limiter goes above its limit.
-- **Ready for production.** It has HTTP middleware, gRPC interceptors, `RateLimit` and `Retry-After` headers, fail open, OpenTelemetry metrics, and Redis Cluster and Sentinel.
+- **Ready for production.** A circuit breaker keeps requests fast when Redis does not reply. Concurrency slots of crashed requests expire. Client addresses come from `X-Forwarded-For` safely behind proxies. It has HTTP middleware, gRPC interceptors, fail open and OpenTelemetry metrics.
 - **Cheap when clients send too many requests.** The deny cache rejects repeated requests from local memory, in 0.17 µs, without a call to Redis.
 
 ---
@@ -71,7 +71,9 @@ redisStore := store.NewRedisStore(redis.NewClient(&redis.Options{Addr: "localhos
 limiter, err := ratelimiter.NewSlidingWindow(redisStore, 100, time.Minute)
 ```
 
-The Redis store uses the clock of the Redis server. Thus, the clocks of your computers do not have to be synchronized.
+The Redis store uses the clock of the Redis server. Thus, the clocks of your computers do not have to be synchronized. It works with Redis 6.2 and later, Redis Cluster and Sentinel, Valkey and Dragonfly.
+
+> **NOTE:** Before you use Redis in production, configure short timeouts and a circuit breaker. Read [Configure the Redis Client](docs/operations.md#configure-the-redis-client).
 
 ### Use a Limiter Directly
 
@@ -91,19 +93,21 @@ if !result.Allowed {
 
 | Area | Features |
 |---|---|
-| Limiters | Fixed window, sliding window, token bucket, leaky bucket, GCRA, concurrency |
-| Stores | Memory (sharded, no goroutines), Redis (atomic Lua scripts, Cluster, Sentinel), deny cache |
-| Requests | `Allow`, `AllowN` for weighted requests, `Wait` to block until a request is permitted |
-| Results | `Allowed`, `Limit`, `Remaining`, `RetryAfter`, `ResetAfter` |
-| Middleware | `net/http`, chi, gin, echo, fiber, gRPC unary and stream |
-| Operations | Fail open, observers, OpenTelemetry metrics, Prometheus through OpenTelemetry |
+| Limiters | Fixed window, sliding window, sliding window counter, token bucket, leaky bucket, GCRA, concurrency with leases |
+| Stores | Memory (sharded, bounded, no goroutines), Redis (atomic Lua scripts, server clock, Cluster, Sentinel, Valkey, Dragonfly), circuit breaker, deny cache |
+| Requests | `Allow`, `AllowN` for weighted requests, `Wait` with backoff, `Peek`, `Refund`, `Reset` |
+| Composition | `All` for many limits on one request, `Selector` for different limits for each client |
+| Results | `Allowed`, `Limit`, `Remaining`, `RetryAfter`, `ResetAfter`, `FailedOpen` |
+| Middleware | `net/http`, chi, gin, echo, fiber, gRPC unary and stream; keys from `X-Forwarded-For` behind trusted proxies; IPv6 /64 keys; three header styles |
+| Operations | Fail open, observers, OpenTelemetry metrics, Prometheus through OpenTelemetry, `slog` logging |
 
 ## Select a Limiter
 
 | Limiter | Use it to | Bursts |
 |---|---|---|
 | Fixed window | Count requests in fixed periods, for example 100 requests each minute. | Up to 2 times the limit at a window boundary. |
-| Sliding window | Count requests in any period of the window length. | No. |
+| Sliding window | Count requests in any period of the window length, exactly. | No. |
+| Sliding window counter | Count requests in any period of the window length, approximately, with three numbers for each key. | No. |
 | Token bucket | Permit short bursts and control the average rate. | Up to the capacity. |
 | Leaky bucket | Keep requests at a steady rate. | Up to the capacity. |
 | GCRA | Do the same as a token bucket, with less data in the store. | Up to the capacity. |
@@ -121,7 +125,8 @@ flowchart LR
     Middleware -->|"AllowN(ctx, key, n)"| Limiter
     Limiter -->|One atomic operation| Cache[Deny cache, optional]
     Cache --> Memory[(Memory store)]
-    Cache --> Redis[(Redis store)]
+    Cache --> Breaker[Circuit breaker]
+    Breaker --> Redis[(Redis store)]
     Limiter -.->|Event| Observer[Observer or OpenTelemetry]
 ```
 
@@ -136,7 +141,7 @@ The limiter validates the key and calls one store operation. The store reads the
 | Limits for each key | Yes | No | Yes | Yes | Yes |
 | Memory store | Yes | Yes | No | Yes | Yes |
 | Redis store | Yes | No | Yes | Yes | No |
-| Algorithms | 5 and concurrency | Token bucket | GCRA | Fixed window | Token bucket |
+| Algorithms | 6 and concurrency | Token bucket | GCRA | Fixed window | Token bucket |
 | HTTP middleware | Yes | No | No | Yes | Yes |
 | gRPC interceptors | Yes | No | No | No | No |
 | Wait for a request | Yes | Yes | No | No | No |
@@ -148,9 +153,9 @@ The comparison uses the versions in [Benchmarks](docs/benchmarks.md). If a value
 
 | Case | ThrottleX | Other libraries |
 |---|---|---|
-| Redis, permitted request | 143 µs | 140–150 µs (`redis_rate`, `ulule/limiter`) |
-| Redis, rejected request, with the deny cache | **0.17 µs** | 142 µs (`redis_rate`) |
-| Memory, many keys and goroutines | 39 ns | 12–44 ns (`sethvargo/go-limiter`, `x/time/rate`, `ulule/limiter`) |
+| Redis, permitted request | 151 µs | 141–149 µs (`redis_rate`, `ulule/limiter`) |
+| Redis, rejected request, with the deny cache | **0.17 µs** | 152 µs (`redis_rate`) |
+| Memory, many keys and goroutines | 39–44 ns | 19–50 ns (`sethvargo/go-limiter`, `x/time/rate`, `ulule/limiter`) |
 
 With Redis, all libraries have almost the same speed, because the call to Redis takes most of the time. In memory, ThrottleX is slower than the fastest libraries, because it validates each key and calculates a full result. For the full results and the test environment, read [Benchmarks](docs/benchmarks.md).
 

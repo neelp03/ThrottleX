@@ -14,3 +14,7 @@ require (
 	go.yaml.in/yaml/v3 v3.0.6 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 )
+
+// v2.0.0 has problems that v2.1.0 fixes: fail open can block each request,
+// concurrency slots can leak, and limiters with different settings can share data.
+retract v2.0.0

@@ -177,14 +177,56 @@ If a key is not valid, `Allow` returns `ErrInvalidKey`.
 
 ## Use Many Limiters with One Store
 
-Many limiters can use the same store. Each limiter type keeps its data with a different prefix. Thus, a token bucket and a sliding window can use the same key without problems.
+Many limiters can use the same store. Each limiter adds its type and a hash of its settings to the keys in the store. Thus, two limiters share data for a key only if they have the same type, the same settings and the same prefix. Two processes with the same limiter share their limits, as they must.
 
-Two limiters of the same type share data for the same key. To keep their data separate, give each limiter its own prefix:
+If two limiters have the same type and the same settings, but must not share data, give each limiter its own prefix. A prefix cannot contain a colon (`:`).
 
 ```go
 login, err := ratelimiter.NewTokenBucket(redisStore, 5, 0.1, ratelimiter.WithPrefix("login"))
-api, err := ratelimiter.NewTokenBucket(redisStore, 100, 10, ratelimiter.WithPrefix("api"))
+signup, err := ratelimiter.NewTokenBucket(redisStore, 5, 0.1, ratelimiter.WithPrefix("signup"))
 ```
+
+> **NOTE:** When you change the settings of a limiter, the limiter uses new keys. Thus, all clients start with a full limit. During a rolling deployment, the old and the new processes count separately.
+
+## Give Different Limits to Different Clients
+
+Use a `Selector` when clients have different limits, for example by their plan. Make one limiter for each plan. Then select the limiter for each request:
+
+```go
+free, err := ratelimiter.NewTokenBucket(redisStore, 10, 1, ratelimiter.WithPrefix("free"))
+pro, err := ratelimiter.NewTokenBucket(redisStore, 100, 10, ratelimiter.WithPrefix("pro"))
+
+limiter := ratelimiter.NewSelector(func(ctx context.Context, key string) (ratelimiter.Limiter, error) {
+    if plans[key] == "pro" {
+        return pro, nil
+    }
+    return free, nil
+})
+```
+
+Make the limiters one time, when your program starts. Do not make a limiter in the function for each request.
+
+## Use Many Limits for One Request
+
+Use `All` to apply many limits to each request. For example, permit 1000 requests each hour, and permit bursts of only 10 requests:
+
+```go
+hourly, err := ratelimiter.NewSlidingWindowCounter(redisStore, 1000, time.Hour)
+burst, err := ratelimiter.NewTokenBucket(redisStore, 10, 1)
+limiter, err := ratelimiter.All(burst, hourly)
+```
+
+`All` permits a request only if all limiters permit it. If one limiter rejects the request, `All` gives back the units that the other limiters recorded. Put the most strict limiter first.
+
+## Read, Give Back and Reset Units
+
+All limiters have these methods:
+
+| Method | Use it to |
+|---|---|
+| `Peek(ctx, key)` | Read the state of a key without a change, for example to show the remaining quota to a user. |
+| `Refund(ctx, key, n)` | Give back units, for example for a request that your service did not do. The concurrency limiter has no `Refund`. Release its leases instead. |
+| `Reset(ctx, key)` | Remove the data of a key, for example when your support team removes a limit for a user. |
 
 ## Handle Errors
 
@@ -197,7 +239,7 @@ api, err := ratelimiter.NewTokenBucket(redisStore, 100, 10, ratelimiter.WithPref
 If `Allow` returns an error, `Result.Allowed` is `false`. Decide what your application must do when the store has a problem:
 
 - To protect your service, reject the request.
-- To keep your service available, permit the request.
+- To keep your service available, permit the request. Use `WithFailOpen` and a circuit breaker. Read [Fail Open](operations.md#fail-open).
 
 ## Make a Limiter from a Configuration
 
@@ -211,6 +253,8 @@ limiter, err := ratelimiter.New(redisStore, ratelimiter.Config{
 })
 ```
 
+`New` returns an error if the configuration sets a field that the policy does not use, for example `Rate` for a sliding window. This finds mistakes in configuration files.
+
 ## Troubleshooting
 
 | Problem | Possible cause | Action |
@@ -219,7 +263,8 @@ limiter, err := ratelimiter.New(redisStore, ratelimiter.Config{
 | `Allow` returns `ErrInvalidKey`. | The key is empty, too long, or contains control characters. | Use a different key. |
 | `Allow` returns `ErrInvalidN`. | `n` is less than 1 or more than the limit. | Use a value of `n` between 1 and the limit. |
 | The limit is too high when many processes run. | The processes use memory stores. | Use one Redis store for all processes. |
-| A fixed window resets at different times on different computers. | The fixed window uses the local clock to select the window, and the clocks are not synchronized. | Synchronize the clocks, for example with NTP, or use a sliding window. |
+| All requests wait for a long time when Redis does not reply. | The Redis client has long timeouts, and no circuit breaker is in use. | Use `store.NewCircuitBreaker`. Read [Fail Open](operations.md#fail-open). |
+| All clients share one limit behind a load balancer. | The key is the address of the load balancer. | Use `httplimit.KeyByForwardedFor`. Read [Select the Key](middleware.md#select-the-key). |
 
 ## Next Steps
 

@@ -121,10 +121,13 @@ func redisLibraries(b *testing.B) map[string]allowFunc {
 	redisRate := redis_rate.NewLimiter(client)
 	redisRateLimit := redis_rate.Limit{Rate: limit, Burst: burst, Period: time.Hour}
 
+	guarded, _ := ratelimiter.NewGCRA(store.NewCircuitBreaker(redisStore, store.BreakerConfig{}), burst, 1e8, ratelimiter.WithPrefix("bench-breaker"))
+
 	return map[string]allowFunc{
-		"throttlex-TokenBucket": throttlex(tb),
-		"throttlex-GCRA":        throttlex(gcra),
-		"throttlex-FixedWindow": throttlex(fw),
+		"throttlex-TokenBucket":         throttlex(tb),
+		"throttlex-GCRA":                throttlex(gcra),
+		"throttlex-GCRA-CircuitBreaker": throttlex(guarded),
+		"throttlex-FixedWindow":         throttlex(fw),
 		"go-redis-redis_rate": func(ctx context.Context, key string) error {
 			_, err := redisRate.Allow(ctx, "bench-redis-rate:"+key, redisRateLimit)
 			return err
