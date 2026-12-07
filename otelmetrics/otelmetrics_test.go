@@ -79,3 +79,32 @@ func TestNewObserver(t *testing.T) {
 		t.Errorf("throttlex.store.duration has %d values, want 5", durations)
 	}
 }
+
+func TestNewObserver_DurationBuckets(t *testing.T) {
+	// Before v2.1.1, the histogram used the default boundaries of OpenTelemetry,
+	// which are for milliseconds. All store operations fell into the bucket 0 to 5 seconds.
+	reader := sdkmetric.NewManualReader()
+	observer, err := NewObserver(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)).Meter("test"))
+	if err != nil {
+		t.Fatalf("NewObserver failed: %v", err)
+	}
+	observer(context.Background(), ratelimiter.Event{Policy: ratelimiter.TokenBucketPolicy, Duration: 200 * time.Microsecond})
+
+	var rm metricdata.ResourceMetrics
+	if err := reader.Collect(context.Background(), &rm); err != nil {
+		t.Fatalf("Collect failed: %v", err)
+	}
+	for _, m := range rm.ScopeMetrics[0].Metrics {
+		h, ok := m.Data.(metricdata.Histogram[float64])
+		if !ok {
+			continue
+		}
+		p := h.DataPoints[0]
+		// 200 µs is in the bucket from 100 µs to 250 µs: the second bucket
+		if p.Bounds[0] != 0.0001 || p.BucketCounts[1] != 1 {
+			t.Errorf("bounds %v, counts %v: 200 µs is not in the bucket from 100 µs to 250 µs", p.Bounds, p.BucketCounts)
+		}
+		return
+	}
+	t.Fatal("no histogram")
+}

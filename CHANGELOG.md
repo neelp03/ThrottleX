@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [v2.1.1] - 2026-12-07
+### Fixed
+- **`otelmetrics` store duration histogram**: The histogram used the default bucket boundaries of OpenTelemetry (0, 5, 10, 25, ...), which are for milliseconds, but it records seconds. All store operations fell into the bucket from 0 to 5 seconds, so the percentiles were wrong, for example a p99 of 4.95 s for calls that took less than 1 ms. The histogram now has buckets from 100 µs to 2.5 s. The test stack in ThrottleX-Test found this problem.
+
 ## [v2.1.0] - 2026-12-07
 This release fixes the problems that a design review found in v2.0.0. v2.0.0 is retracted. Some changes are not compatible with v2.0.0. Read [Upgrade from v2.0.0 to v2.1.0](docs/migrating-to-v2.md#upgrade-from-v200-to-v210).
 

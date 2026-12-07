@@ -7,9 +7,9 @@ require (
 	github.com/go-chi/chi/v5 v5.5.0
 	github.com/gofiber/fiber/v3 v3.7.0
 	github.com/labstack/echo/v5 v5.4.7
-	github.com/neelp03/throttlex/grpclimit/v2 v2.1.0
-	github.com/neelp03/throttlex/otelmetrics/v2 v2.1.0
-	github.com/neelp03/throttlex/v2 v2.1.0
+	github.com/neelp03/throttlex/grpclimit/v2 v2.1.1
+	github.com/neelp03/throttlex/otelmetrics/v2 v2.1.1
+	github.com/neelp03/throttlex/v2 v2.1.1
 	github.com/prometheus/client_golang v1.25.0
 	github.com/redis/go-redis/v9 v9.24.1
 	go.opentelemetry.io/otel/exporters/prometheus v0.70.0

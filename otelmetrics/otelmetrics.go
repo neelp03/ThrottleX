@@ -30,6 +30,13 @@ const (
 	OutcomeFailedOpen = "failed_open"
 )
 
+// durationBuckets are the boundaries of the store duration histogram, in
+// seconds. The default boundaries of OpenTelemetry (0, 5, 10, 25, ...) are for
+// milliseconds: with them, all store operations fall into the first bucket.
+var durationBuckets = []float64{
+	0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5,
+}
+
 // NewObserver makes an observer that records metrics with the meter.
 // Give it to ratelimiter.WithObserver.
 func NewObserver(meter metric.Meter) (func(context.Context, ratelimiter.Event), error) {
@@ -38,7 +45,8 @@ func NewObserver(meter metric.Meter) (func(context.Context, ratelimiter.Event), 
 		metric.WithUnit("{request}"))
 	duration, err2 := meter.Float64Histogram("throttlex.store.duration",
 		metric.WithDescription("The time of each store operation."),
-		metric.WithUnit("s"))
+		metric.WithUnit("s"),
+		metric.WithExplicitBucketBoundaries(durationBuckets...))
 	if err := errors.Join(err1, err2); err != nil {
 		return nil, err
 	}
