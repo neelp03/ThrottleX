@@ -5,14 +5,18 @@ on:
     branches:
       - main
       - develop
+      - v2
   pull_request:
     branches:
       - main
       - develop
+      - v2
+
+permissions:
+  contents: read
 
 jobs:
-  build:
-
+  test:
     runs-on: ubuntu-latest
 
     services:
@@ -24,54 +28,85 @@ jobs:
 
     strategy:
       matrix:
-        go-version: ['1.21.x']
+        go-version: ['1.26.x', 'stable']
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v3
+        uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v4
+        uses: actions/setup-go@v7
         with:
           go-version: ${{ matrix.go-version }}
 
-      - name: Install Dependencies
-        run: go mod download
-
-      - name: Wait for Redis
-        run: |
-          for i in {1..10}; do
-            (echo > /dev/tcp/localhost/6379) >/dev/null 2>&1 && break
-            sleep 1
-          done
-
       - name: Run Linters
-        uses: golangci/golangci-lint-action@v3
+        uses: golangci/golangci-lint-action@v9
         with:
-          version: v1.54.2
+          version: v2.15
           args: --timeout=5m
 
       - name: Run Tests
         env:
           REDIS_ADDR: localhost:6379
-        run: go test -race -v ./...
-
-      - name: Run Benchmarks
-        run: go test -bench=. -run=^$ ./...
-
-      - name: Generate Coverage Report
-        run: go test -coverprofile=coverage.out ./...
+        run: go test -race -coverprofile=coverage.out ./...
 
       - name: Upload Coverage to Codecov
-        uses: codecov/codecov-action@v3
+        if: matrix.go-version == '1.26.x'
+        uses: codecov/codecov-action@v7
         with:
           files: coverage.out
           flags: unittests
           fail_ci_if_error: true
           token: ${{ secrets.CODECOV_TOKEN }}
 
-      - name: Build
-        run: go build ./...
+      - name: Run Benchmarks Once
+        env:
+          REDIS_ADDR: localhost:6379
+        run: go test -run '^$' -bench . -benchtime 1x ./...
+
+      - name: Fuzz
+        if: matrix.go-version == 'stable'
+        run: |
+          go test -run '^$' -fuzz FuzzLimiters -fuzztime 30s ./ratelimiter
+          go test -run '^$' -fuzz FuzzValidateKey -fuzztime 10s ./ratelimiter
 
       - name: Security Scan
-        run: go list -m all | go run golang.org/x/vuln/cmd/govulncheck@latest
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
+  examples:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: stable
+
+      - name: Lint Examples
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.15
+          working-directory: examples
+          args: --timeout=5m
+
+      - name: Lint Benchmarks
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.15
+          working-directory: benchmarks
+          args: --timeout=5m
+
+      - name: Build Examples
+        working-directory: examples
+        run: go vet ./...
+
+      - name: Check the Code in the Documentation
+        working-directory: examples
+        run: go run ./internal/checkdocs
+
+      - name: Build Benchmarks
+        working-directory: benchmarks
+        run: go vet ./...

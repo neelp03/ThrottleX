@@ -4,112 +4,67 @@ import (
 	"testing"
 	"time"
 
-	"github.com/neelp03/throttlex/store"
+	"github.com/neelp03/throttlex/v2/store"
 )
 
-func TestLeakyBucketLimiter_Allow(t *testing.T) {
-	s := store.NewMemoryStore()
-	lb, err := NewLeakyBucketLimiter(s, 5, 1.0)
+func newTestLeakyBucket(t *testing.T, capacity int, rate float64) (*LeakyBucket, *fakeClock) {
+	t.Helper()
+	clock := newFakeClock()
+	limiter, err := NewLeakyBucket(store.NewMemoryStore(), capacity, rate, withClock(clock))
 	if err != nil {
-		t.Fatalf("Error creating LeakyBucketLimiter: %v", err)
+		t.Fatalf("NewLeakyBucket failed: %v", err)
 	}
+	return limiter, clock
+}
 
-	key := "test_key"
+func TestLeakyBucket(t *testing.T) {
+	limiter, clock := newTestLeakyBucket(t, 5, 1)
 
-	// Initially, all requests should be allowed until capacity is reached
-	for i := 0; i < 5; i++ {
-		allowed, err := lb.Allow(key)
-		if err != nil {
-			t.Fatalf("Error on Allow(): %v", err)
-		}
-		if !allowed {
-			t.Errorf("Expected Allow() to return true at iteration %d", i)
-		}
-	}
+	expectAllowN(t, limiter, "user1", 5, Result{Allowed: true, Limit: 5, Remaining: 0, ResetAfter: 5 * time.Second})
+	expectAllowN(t, limiter, "user1", 2, Result{Limit: 5, Remaining: 0, RetryAfter: 2 * time.Second, ResetAfter: 5 * time.Second})
 
-	// Bucket should now be full
-	allowed, err := lb.Allow(key)
-	if err != nil {
-		t.Fatalf("Error on Allow(): %v", err)
-	}
-	if allowed {
-		t.Errorf("Expected Allow() to return false when bucket is full")
-	}
+	// One unit leaks out every second
+	clock.Advance(999 * time.Millisecond)
+	expectAllowed(t, limiter, "user1", 1, false)
+	clock.Advance(time.Millisecond)
+	expectAllowed(t, limiter, "user1", 1, true)
+	expectAllowed(t, limiter, "user1", 1, false)
 
-	// Wait for 1 second to leak tokens
-	time.Sleep(1 * time.Second)
+	// An empty bucket holds no more than capacity
+	clock.Advance(time.Hour)
+	expectAllowed(t, limiter, "user1", 5, true)
+	expectAllowed(t, limiter, "user1", 1, false)
+}
 
-	// One token should have leaked
-	allowed, err = lb.Allow(key)
-	if err != nil {
-		t.Fatalf("Error on Allow(): %v", err)
-	}
-	if !allowed {
-		t.Errorf("Expected Allow() to return true after leaking one token")
+func TestLeakyBucket_RateAboveOnePerSecond(t *testing.T) {
+	// Before a fix, leak rates above 1/s never advanced the last leak time,
+	// so after the first leak the limiter allowed every request.
+	limiter, clock := newTestLeakyBucket(t, 1, 10)
+
+	expectAllowed(t, limiter, "user1", 1, true)
+	expectAllowed(t, limiter, "user1", 1, false)
+	for range 10 {
+		clock.Advance(100 * time.Millisecond)
+		expectAllowed(t, limiter, "user1", 1, true)
+		expectAllowed(t, limiter, "user1", 10, false)
 	}
 }
 
-func TestLeakyBucketLimiter_Persistence(t *testing.T) {
-	s := store.NewMemoryStore()
-	lb, err := NewLeakyBucketLimiter(s, 5, 1.0)
-	if err != nil {
-		t.Fatalf("Error creating LeakyBucketLimiter: %v", err)
-	}
+func TestLeakyBucket_FractionalLeak(t *testing.T) {
+	limiter, clock := newTestLeakyBucket(t, 1, 2)
 
-	key := "test_key"
-
-	// Simulate state
-	state := &store.LeakyBucketState{
-		Queue:        3,
-		LastLeakTime: time.Now().Add(-2 * time.Second),
-	}
-	err = s.SetLeakyBucket(key, state, time.Hour*24)
-	if err != nil {
-		t.Fatalf("Error setting state: %v", err)
-	}
-
-	// Allow should use the persisted state
-	allowed, err := lb.Allow(key)
-	if err != nil {
-		t.Fatalf("Error on Allow(): %v", err)
-	}
-	if !allowed {
-		t.Errorf("Expected Allow() to return true after loading state")
-	}
+	expectAllowed(t, limiter, "user1", 1, true)
+	// Partial leaks accumulate: two 250ms steps leak one unit at 2/s
+	clock.Advance(250 * time.Millisecond)
+	expectAllowed(t, limiter, "user1", 1, false)
+	clock.Advance(250 * time.Millisecond)
+	expectAllowed(t, limiter, "user1", 1, true)
 }
 
-func TestLeakyBucketLimiter_Concurrency(t *testing.T) {
-	s := store.NewMemoryStore()
-	lb, err := NewLeakyBucketLimiter(s, 100, 100.0)
-	if err != nil {
-		t.Fatalf("Error creating LeakyBucketLimiter: %v", err)
-	}
+func TestLeakyBucket_Concurrent(t *testing.T) {
+	limiter, _ := newTestLeakyBucket(t, 50, 0.001)
 
-	key := "test_key"
-	done := make(chan bool)
-	for i := 0; i < 100; i++ {
-		go func() {
-			allowed, err := lb.Allow(key)
-			if err != nil {
-				t.Errorf("Error on Allow(): %v", err)
-			}
-			if !allowed {
-				t.Errorf("Expected Allow() to return true in concurrent execution")
-			}
-			done <- true
-		}()
-	}
-
-	for i := 0; i < 100; i++ {
-		<-done
-	}
-
-	// Verify that the queue size is 100
-	state, err := s.GetLeakyBucket(key)
-	if err != nil {
-		t.Fatalf("Error getting state: %v", err)
-	}
-	if state.Queue != 100 {
-		t.Errorf("Expected queue size to be 100, got %v", state.Queue)
+	if got := countAllowed(t, limiter, "user1", 200); got != 50 {
+		t.Errorf("allowed %d concurrent requests, want 50", got)
 	}
 }

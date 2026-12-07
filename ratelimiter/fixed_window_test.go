@@ -1,189 +1,80 @@
-// ratelimiter/fixed_window_test.go
 package ratelimiter
 
 import (
 	"testing"
 	"time"
 
-	"github.com/neelp03/throttlex/store"
+	"github.com/neelp03/throttlex/v2/store"
 )
 
-func TestFixedWindowLimiter(t *testing.T) {
-	memStore := store.NewMemoryStore()
-	limiter, err := NewFixedWindowLimiter(memStore, 5, time.Second*1)
+func newTestFixedWindow(t *testing.T, limit int, window time.Duration) (*FixedWindow, *fakeClock) {
+	t.Helper()
+	clock := newFakeClock()
+	// Start at the beginning of a window
+	clock.now = clock.now.Truncate(window)
+	limiter, err := NewFixedWindow(store.NewMemoryStore(), limit, window, withClock(clock))
 	if err != nil {
-		t.Errorf("Failed to create rate limiter: %v", err)
+		t.Fatalf("NewFixedWindow failed: %v", err)
 	}
-	key := "user1"
+	return limiter, clock
+}
 
-	// Simulate 5 allowed requests
-	for i := 0; i < 5; i++ {
-		allowed, err := limiter.Allow(key)
-		if err != nil {
-			t.Errorf("Unexpected error: %v", err)
-		}
-		if !allowed {
-			t.Errorf("Request %d should be allowed", i+1)
-		}
-	}
+func TestFixedWindow(t *testing.T) {
+	limiter, clock := newTestFixedWindow(t, 5, time.Second)
 
-	// 6th request should be blocked
-	allowed, err := limiter.Allow(key)
-	if err != nil {
-		t.Errorf("Unexpected error: %v", err)
-	}
-	if allowed {
-		t.Errorf("6th request should not be allowed")
-	}
+	expectAllowN(t, limiter, "user1", 2, Result{Allowed: true, Limit: 5, Remaining: 3, ResetAfter: time.Second})
+	clock.Advance(400 * time.Millisecond)
+	expectAllowN(t, limiter, "user1", 3, Result{Allowed: true, Limit: 5, Remaining: 0, ResetAfter: 600 * time.Millisecond})
+	expectAllowN(t, limiter, "user1", 1, Result{Limit: 5, Remaining: 0, RetryAfter: 600 * time.Millisecond, ResetAfter: 600 * time.Millisecond})
 
-	// Wait for the window to expire
-	time.Sleep(time.Second * 1)
+	// A new window starts
+	clock.Advance(600 * time.Millisecond)
+	expectAllowN(t, limiter, "user1", 5, Result{Allowed: true, Limit: 5, Remaining: 0, ResetAfter: time.Second})
+}
 
-	// Next request should be allowed after window resets
-	allowed, err = limiter.Allow(key)
-	if err != nil {
-		t.Errorf("Unexpected error: %v", err)
-	}
-	if !allowed {
-		t.Errorf("Request after window reset should be allowed")
-	}
+func TestFixedWindow_RejectedRequestUsesNoUnits(t *testing.T) {
+	limiter, _ := newTestFixedWindow(t, 5, time.Minute)
 
-	// Wait for the window to expire
-	time.Sleep(time.Second * 1)
+	expectAllowN(t, limiter, "user1", 4, Result{Allowed: true, Limit: 5, Remaining: 1, ResetAfter: time.Minute})
+	expectAllowN(t, limiter, "user1", 3, Result{Limit: 5, Remaining: 1, RetryAfter: time.Minute, ResetAfter: time.Minute})
+	expectAllowN(t, limiter, "user1", 1, Result{Allowed: true, Limit: 5, Remaining: 0, ResetAfter: time.Minute})
+}
 
-	// Edge case: negative limit
-	_, err = NewFixedWindowLimiter(memStore, -1, time.Second)
-	if err == nil {
-		t.Error("Expected error when limit is set to a negative value")
-	}
+func TestFixedWindow_SubSecondWindow(t *testing.T) {
+	// Before a fix, windows shorter than a second panicked with a division by zero
+	limiter, clock := newTestFixedWindow(t, 2, 100*time.Millisecond)
 
-	// Edge case: zero window duration
-	_, err = NewFixedWindowLimiter(memStore, 5, 0)
-	if err == nil {
-		t.Error("Expected error when window duration is set to zero")
+	expectAllowed(t, limiter, "user1", 2, true)
+	expectAllowed(t, limiter, "user1", 1, false)
+	clock.Advance(100 * time.Millisecond)
+	expectAllowed(t, limiter, "user1", 2, true)
+	expectAllowed(t, limiter, "user1", 1, false)
+}
+
+func TestFixedWindow_FractionalSecondWindow(t *testing.T) {
+	// Before a fix, a 1.5s window was truncated to 1s
+	limiter, clock := newTestFixedWindow(t, 1, 1500*time.Millisecond)
+
+	expectAllowed(t, limiter, "user1", 1, true)
+	clock.Advance(1200 * time.Millisecond)
+	expectAllowed(t, limiter, "user1", 1, false)
+	clock.Advance(300 * time.Millisecond)
+	expectAllowed(t, limiter, "user1", 1, true)
+}
+
+func TestFixedWindow_KeysAreIndependent(t *testing.T) {
+	limiter, _ := newTestFixedWindow(t, 2, time.Minute)
+
+	for _, ip := range []string{"192.168.1.1", "192.168.1.2", "2001:db8::1"} {
+		expectAllowed(t, limiter, ip, 2, true)
+		expectAllowed(t, limiter, ip, 1, false)
 	}
 }
 
-func TestFixedWindowLimiter_MultipleIPs(t *testing.T) {
-	memStore := store.NewMemoryStore()
-	limiter, err := NewFixedWindowLimiter(memStore, 10, time.Second*5)
-	if err != nil {
-		t.Fatalf("Failed to create FixedWindowLimiter: %v", err)
-	}
+func TestFixedWindow_Concurrent(t *testing.T) {
+	limiter, _ := newTestFixedWindow(t, 50, time.Minute)
 
-	// Define a set of IPs to test
-	ips := []string{
-		"192.168.1.1", "192.168.1.2", "192.168.1.3",
-		"192.168.1.4", "192.168.1.5", "192.168.1.6",
-		"192.168.1.7", "192.168.1.8", "192.168.1.9",
-		"192.168.1.10",
-	}
-
-	// Allow 10 requests for each IP and ensure each IP is allowed up to the limit
-	for _, ip := range ips {
-		for i := 0; i < 10; i++ {
-			allowed, err := limiter.Allow(ip)
-			if err != nil {
-				t.Errorf("Unexpected error for IP %s: %v", ip, err)
-			}
-			if !allowed {
-				t.Errorf("Request %d should be allowed for IP %s", i+1, ip)
-			}
-		}
-		// 11th request should be blocked for each IP
-		allowed, err := limiter.Allow(ip)
-		if err != nil {
-			t.Errorf("Unexpected error for IP %s: %v", ip, err)
-		}
-		if allowed {
-			t.Errorf("11th request should not be allowed for IP %s", ip)
-		}
-	}
-
-	// Wait for the window to expire, then check again
-	time.Sleep(time.Second * 5)
-	for _, ip := range ips {
-		allowed, err := limiter.Allow(ip)
-		if err != nil {
-			t.Errorf("Unexpected error after window reset for IP %s: %v", ip, err)
-		}
-		if !allowed {
-			t.Errorf("Request after window reset should be allowed for IP %s", ip)
-		}
-	}
-
-	// Edge cases:
-	// 1. Check behavior with an empty IP string
-	allowed, err := limiter.Allow("")
-	if err == nil || allowed {
-		t.Errorf("Expected error or disallowed access for empty IP")
-	}
-
-	// 2. Check behavior with non-standard IP format
-	invalidIP := "invalidIP"
-	allowed, err = limiter.Allow(invalidIP)
-	if err != nil {
-		t.Errorf("Unexpected error for invalid IP %s: %v", invalidIP, err)
-	}
-	if !allowed {
-		t.Errorf("Expected first request to be allowed for invalid IP format %s", invalidIP)
-	}
-
-	// 3. Check large number of requests for a single IP beyond the threshold
-	singleIP := "192.168.2.1"
-	for i := 0; i < 20; i++ {
-		allowed, err := limiter.Allow(singleIP)
-		if err != nil {
-			t.Errorf("Unexpected error for IP %s: %v", singleIP, err)
-		}
-		if i < 10 && !allowed {
-			t.Errorf("Request %d should be allowed for IP %s", i+1, singleIP)
-		}
-		if i >= 10 && allowed {
-			t.Errorf("Request %d should be denied for IP %s after limit is reached", i+1, singleIP)
-		}
-	}
-}
-
-func TestFixedWindowLimiter_InvalidKey(t *testing.T) {
-	memStore := store.NewMemoryStore()
-	limiter, err := NewFixedWindowLimiter(memStore, 5, time.Second*1)
-	if err != nil {
-		t.Fatalf("Failed to create FixedWindowLimiter: %v", err)
-	}
-
-	// Test cases for invalid keys
-	testCases := []struct {
-		key     string
-		name    string
-		wantErr bool
-	}{
-		{"", "Empty Key", true},
-		{"invalidKey!", "Invalid Format Key", true},
-		{
-			"thisisaverylongkeythatshouldnotbeallowedbecauseitexceedsthe256characterlimitandweareusingitjustfortestpurposesbutintheenditshoulddefinitelytriggeranerrorsoheregoesthelongstringwiththemaximumlengthofcharactersallowedbytheapplicationaddedextracharacterstomakeitsureitisover256characters",
-			"Overly Long Key", true,
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			allowed, err := limiter.Allow(tc.key)
-			if tc.wantErr {
-				if err == nil {
-					t.Errorf("Expected error for %s but got none", tc.name)
-				}
-				if allowed {
-					t.Errorf("Expected disallowed access for %s, but got allowed", tc.name)
-				}
-			} else {
-				if err != nil {
-					t.Errorf("Unexpected error for %s: %v", tc.name, err)
-				}
-				if !allowed {
-					t.Errorf("Expected allowed access for %s, but got disallowed", tc.name)
-				}
-			}
-		})
+	if got := countAllowed(t, limiter, "user1", 200); got != 50 {
+		t.Errorf("allowed %d concurrent requests, want 50", got)
 	}
 }

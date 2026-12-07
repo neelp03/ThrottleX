@@ -1,0 +1,64 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+
+    services:
+      redis:
+        image: redis:6.2
+        ports:
+          - 6379:6379
+        options: --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 5
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: stable
+
+      - name: Run Tests
+        env:
+          REDIS_ADDR: localhost:6379
+        run: go test -race ./...
+
+      - name: Get the Release Notes from the Changelog
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          # Copy the section of the changelog that starts with "## [<tag>]"
+          awk -v heading="## [$TAG]" '
+            index($0, heading) == 1 { found = 1; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md > notes.md
+          if [ ! -s notes.md ]; then
+            echo "CHANGELOG.md has no section that starts with '## [$TAG]'." >&2
+            exit 1
+          fi
+
+      - name: Make the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          # A tag with a hyphen, for example v2.1.0-rc1, is a pre-release
+          prerelease=""
+          case "$TAG" in *-*) prerelease="--prerelease" ;; esac
+          gh release create "$TAG" --title "$TAG" --notes-file notes.md --verify-tag $prerelease
+
+      - name: Tell the Go Module Proxy about the Version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: curl -sf "https://proxy.golang.org/github.com/neelp03/throttlex/v2/@v/$TAG.info"

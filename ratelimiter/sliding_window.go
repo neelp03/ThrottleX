@@ -1,115 +1,50 @@
 package ratelimiter
 
 import (
+	"context"
 	"errors"
-	"sync"
 	"time"
 
-	"github.com/neelp03/throttlex/store"
+	"github.com/neelp03/throttlex/v2/store"
 )
 
-// SlidingWindowLimiter implements the sliding window rate-limiting algorithm.
-type SlidingWindowLimiter struct {
-	store           store.Store
-	limit           int
-	window          time.Duration
-	mutexes         sync.Map
-	cleanupTicker   *time.Ticker
-	cleanupStopCh   chan struct{}
-	cleanupInterval time.Duration
+// SlidingWindow permits a maximum number of units for each key in any period
+// of the window length. It keeps the time of each unit.
+//
+// This limiter is more accurate than a FixedWindow. It uses more memory,
+// because it keeps one entry for each unit in the window.
+type SlidingWindow struct {
+	base
+	limit  int64
+	window time.Duration
 }
 
-// NewSlidingWindowLimiter creates a new instance of SlidingWindowLimiter.
-func NewSlidingWindowLimiter(store store.Store, limit int, window time.Duration) (*SlidingWindowLimiter, error) {
+// NewSlidingWindow makes a SlidingWindow limiter. It permits limit units in
+// any period of the window length.
+func NewSlidingWindow(s store.Store, limit int, window time.Duration, opts ...Option) (*SlidingWindow, error) {
 	if limit <= 0 {
-		return nil, errors.New("limit must be greater than zero")
+		return nil, errors.New("ratelimiter: limit must be greater than zero")
 	}
 	if window <= 0 {
-		return nil, errors.New("window duration must be greater than zero")
+		return nil, errors.New("ratelimiter: window must be greater than zero")
 	}
-	if store == nil {
-		return nil, errors.New("store cannot be nil")
+	b, err := newBase(s, SlidingWindowPolicy, "sw", opts)
+	if err != nil {
+		return nil, err
 	}
-
-	limiter := &SlidingWindowLimiter{
-		store:           store,
-		limit:           limit,
-		window:          window,
-		mutexes:         sync.Map{},
-		cleanupInterval: time.Minute * 5,
-		cleanupStopCh:   make(chan struct{}),
-	}
-	go limiter.startMutexCleanup()
-	return limiter, nil
+	return &SlidingWindow{base: b, limit: int64(limit), window: window}, nil
 }
 
-// getMutex returns the mutex associated with the key.
-func (l *SlidingWindowLimiter) getMutex(key string) *keyMutex {
-	mutexInterface, _ := l.mutexes.LoadOrStore(key, &keyMutex{
-		mu:         &sync.Mutex{},
-		lastAccess: time.Now(),
+// Allow records one request for the key.
+func (l *SlidingWindow) Allow(ctx context.Context, key string) (Result, error) {
+	return l.AllowN(ctx, key, 1)
+}
+
+// AllowN records a request that uses n units for the key, if the window has
+// n units. A rejected request does not use units.
+func (l *SlidingWindow) AllowN(ctx context.Context, key string, n int) (Result, error) {
+	return l.allow(ctx, key, n, l.limit, func(storeKey string, now time.Time) (Result, error) {
+		r, err := l.store.SlidingWindow(ctx, storeKey, now, l.window, int64(n), l.limit)
+		return result(r, l.limit), err
 	})
-	return mutexInterface.(*keyMutex)
-}
-
-// Allow checks whether a request associated with the given key is allowed.
-func (l *SlidingWindowLimiter) Allow(key string) (bool, error) {
-	if err := validateKey(key); err != nil {
-		return false, err
-	}
-
-	km := l.getMutex(key)
-	km.mu.Lock()
-	defer km.mu.Unlock()
-	km.lastAccess = time.Now()
-
-	now := time.Now().UnixNano()
-	windowStart := now - l.window.Nanoseconds()
-
-	count, err := l.store.CountTimestamps(key, windowStart, now)
-	if err != nil {
-		return false, err
-	}
-
-	allowed := count < int64(l.limit)
-	if !allowed {
-		return false, nil
-	}
-
-	err = l.store.AddTimestamp(key, now, l.window)
-	if err != nil {
-		return false, err
-	}
-
-	return true, nil
-}
-
-// startMutexCleanup runs a background goroutine to clean up unused mutexes.
-func (l *SlidingWindowLimiter) startMutexCleanup() {
-	l.cleanupTicker = time.NewTicker(l.cleanupInterval)
-	for {
-		select {
-		case <-l.cleanupTicker.C:
-			now := time.Now()
-			l.mutexes.Range(func(key, value interface{}) bool {
-				km := value.(*keyMutex)
-				km.mu.Lock()
-				if now.Sub(km.lastAccess) > l.cleanupInterval*2 {
-					km.mu.Unlock()
-					l.mutexes.Delete(key)
-				} else {
-					km.mu.Unlock()
-				}
-				return true
-			})
-		case <-l.cleanupStopCh:
-			l.cleanupTicker.Stop()
-			return
-		}
-	}
-}
-
-// StopCleanup stops the mutex cleanup goroutine.
-func (l *SlidingWindowLimiter) StopCleanup() {
-	close(l.cleanupStopCh)
 }

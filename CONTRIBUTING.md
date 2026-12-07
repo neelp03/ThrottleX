@@ -1,169 +1,157 @@
-# Contributing to Throttlex
+# Contributing to ThrottleX
 
-Thank you for considering contributing to **Throttlex**! Your contributions are highly appreciated and help improve this project for everyone.
+Thank you for your help with ThrottleX. This guide tells how to set up the project, run the tests and send changes.
 
 ---
 
-## Table of Contents
+## Contents
 
-- [Getting Started](#getting-started)
-  - [Fork the Repository](#fork-the-repository)
-  - [Clone Your Fork](#clone-your-fork)
-  - [Set Upstream Remote](#set-upstream-remote)
-- [Setting Up the Development Environment](#setting-up-the-development-environment)
-  - [Prerequisites](#prerequisites)
-  - [Installing Dependencies](#installing-dependencies)
-- [Code Contribution Guidelines](#code-contribution-guidelines)
-  - [Coding Standards](#coding-standards)
-  - [Formatting and Linting](#formatting-and-linting)
-  - [Commit Messages](#commit-messages)
-- [Running Tests](#running-tests)
-  - [Unit Tests](#unit-tests)
-  - [Integration Tests](#integration-tests)
-- [Submitting Changes](#submitting-changes)
-  - [Pull Request Guidelines](#pull-request-guidelines)
-- [Issue Reporting](#issue-reporting)
-- [Code of Conduct](#code-of-conduct)
+- [Set Up the Project](#set-up-the-project)
+- [Run the Tests](#run-the-tests)
+- [Code Rules](#code-rules)
+- [Documentation Rules](#documentation-rules)
+- [Send a Change](#send-a-change)
+- [Make a Release](#make-a-release)
+- [Report an Issue](#report-an-issue)
 - [License](#license)
 
 ---
 
-## Getting Started
-
-### Fork the Repository
-
-Click the **Fork** button at the top right of the [repository page](https://github.com/neelp03/throttlex) to create your own copy of the repository.
-
-### Clone Your Fork
-
-Clone your forked repository to your local machine:
-
-```bash
-git clone https://github.com/yourusername/throttlex.git
-cd throttlex
-```
-
-Replace `yourusername` with your GitHub username.
-
-### Set Upstream Remote
-
-Set the original repository as the upstream remote:
-
-```bash
-git remote add upstream https://github.com/neelp03/throttlex.git
-```
-
-This allows you to keep your fork up-to-date with the latest changes.
-
----
-
-## Setting Up the Development Environment
+## Set Up the Project
 
 ### Prerequisites
 
-- **Go**: Ensure you have Go version **1.21.x** or later installed. Download it from [golang.org](https://golang.org/dl/).
+- Go 1.26 or later. Get it from [go.dev](https://go.dev/dl/).
+- Git.
+- [golangci-lint](https://golangci-lint.run/) version 2.
+- Redis. This is optional. The tests use an in-process Redis server if you do not have Redis.
 
-- **Git**: Install Git and configure it with your user name and email.
+### Get the Code
 
-- **Redis**: If you plan to work on features involving Redis, install Redis locally or run it via Docker.
+1. On GitHub, click **Fork** on the [repository page](https://github.com/neelp03/throttlex).
+2. Clone your fork. Replace `yourusername` with your GitHub user name:
 
-### Installing Dependencies
+   ```bash
+   git clone https://github.com/yourusername/throttlex.git
+   cd throttlex
+   ```
 
-Navigate to the project directory and download the module dependencies:
+3. Add the main repository as the `upstream` remote:
+
+   ```bash
+   git remote add upstream https://github.com/neelp03/throttlex.git
+   ```
+
+4. Download the dependencies:
+
+   ```bash
+   go mod download
+   ```
+
+---
+
+## Run the Tests
+
+### Run All Tests
+
+Run this command:
 
 ```bash
-go mod download
+go test -race ./...
 ```
 
----
+The tests do not need a Redis server. They use [miniredis](https://github.com/alicebob/miniredis), an in-process Redis server.
 
-## Code Contribution Guidelines
+### Run the Tests with a Real Redis Server
 
-### Coding Standards
+Miniredis does not run the Lua scripts exactly as Redis does. Before you change the Redis store, run the tests with a real Redis server:
 
-- **Follow Go Conventions**: Adhere to the standard Go coding conventions. Refer to [Effective Go](https://golang.org/doc/effective_go.html) for guidance.
+1. Start Redis. For example, use Docker:
 
-- **Comment Your Code**: Document all exported functions, types, and packages with clear comments.
+   ```bash
+   docker run -d -p 6379:6379 redis:7
+   ```
 
-- **Write Idiomatic Go**: Use idiomatic Go patterns and best practices.
+2. Set `REDIS_ADDR` and run the tests:
 
-### Formatting and Linting
+   ```bash
+   REDIS_ADDR=localhost:6379 go test -race ./...
+   ```
 
-- **Code Formatting**: Use `gofmt -s` to format your code.
+> **CAUTION:** The tests write keys that start with `throttlex-test:` and `Test`. Do not use a Redis server that has production data.
 
-  ```bash
-  gofmt -s -w .
-  ```
+### Test Packages
 
-- **Linting**: Use `golangci-lint` to check for code issues.
-
-  ```bash
-  golangci-lint run
-  ```
-
-- **Editor Configuration**: Configure your editor or IDE to format code on save and highlight linting issues.
-
-### Commit Messages
-
-- **Use Clear Messages**: Write concise and descriptive commit messages.
-
-- **Commit Structure**:
-
-  ```
-  Subject: Brief description of the change (max 50 characters)
-
-  Optional detailed explanation, wrapping at 72 characters.
-  ```
-
-- **Example**:
-
-  ```
-  Add sliding window rate limiter
-
-  Implemented a new sliding window rate limiter to provide smoother rate limiting over time windows.
-  ```
+| Package | What it tests |
+|---|---|
+| `ratelimiter` | Each limiter. These tests use a fake clock, so they do not wait. |
+| `store` | Each store. The same tests run on the memory store, the Redis store and the deny cache. |
+| `httplimit` | The HTTP middleware, with `httptest`. |
+| `grpclimit` | The gRPC interceptors, with an in-process gRPC server. |
+| `otelmetrics` | The metrics, with the OpenTelemetry SDK. |
+| `tests` | All parts together, with real time. |
 
 ---
 
-## Running Tests
+### Run the Fuzz Tests
 
-### Unit Tests
-
-Run unit tests with:
+The fuzz tests send random sequences of requests to the limiters. They check that no limiter goes above its limit.
 
 ```bash
-go test -race -v ./...
+go test -run '^$' -fuzz FuzzLimiters -fuzztime 60s ./ratelimiter
 ```
 
-### Integration Tests
+If the fuzz test finds a problem, it writes the input to `ratelimiter/testdata/fuzz`. Add this file to your pull request. Then the input becomes a test.
 
-Integration tests may require external services like Redis.
+### Check the Examples and the Documentation
 
-- **Start Redis**: Ensure Redis is running locally on `localhost:6379`. You can use Docker:
+The `examples` directory is a separate module. Each Go code block in the documentation must compile. Run these commands:
 
-  ```bash
-  docker run -p 6379:6379 -d redis:6.2
-  ```
+```bash
+cd examples
+go vet ./...
+go run ./internal/checkdocs
+```
 
-- **Run Integration Tests**:
+To skip a code block, for example code of an old version, put the line `<!-- checkdocs:skip -->` before it.
 
-  ```bash
-  go test -tags=integration -race -v ./...
-  ```
+### Run the Benchmarks
 
-- **Environment Variables**: If Redis is on a different host or port, set `REDIS_ADDR`:
-
-  ```bash
-  REDIS_ADDR=your_redis_host:6379 go test -tags=integration -race -v ./...
-  ```
+Read [Benchmarks](docs/benchmarks.md#run-the-benchmarks).
 
 ---
 
-## Submitting Changes
+## Code Rules
 
-### Pull Request Guidelines
+- Follow [Effective Go](https://go.dev/doc/effective_go).
+- Format your code with `gofmt -s -w .`.
+- Run `golangci-lint run ./...`. Make sure that it shows no issues.
+- Write a doc comment for each exported type, function and method.
+- Add a test for each bug that you fix. The test must fail without your fix.
+- Do not use `time.Sleep` in the tests of the `ratelimiter` package. Use the fake clock and the `withClock` option in `ratelimiter/helpers_test.go`. Only the tests of `Wait` can use real time.
+- Each store operation must be atomic. Read [Architecture](docs/architecture.md) for more information.
 
-1. **Sync with Upstream**:
+---
+
+## Documentation Rules
+
+Write documentation in [ASD-STE100 Simplified Technical English](https://www.asd-ste100.org/). These are the most important rules:
+
+- Write short sentences. Use a maximum of 20 words in an instruction and 25 words in a description.
+- Write one instruction in each sentence.
+- Use the imperative in instructions. For example, write "Run the tests", not "You should run the tests".
+- Use the active voice.
+- Use one word for one meaning. For example, always use "key" for the client identifier.
+- Start a note with **NOTE:**, a caution with **CAUTION:** and a warning with **WARNING:**.
+- Make sure that each code example compiles.
+
+These rules apply to Markdown files and to doc comments in Go code.
+
+---
+
+## Send a Change
+
+1. Get the latest changes from `upstream`:
 
    ```bash
    git checkout main
@@ -171,64 +159,78 @@ Integration tests may require external services like Redis.
    git merge upstream/main
    ```
 
-2. **Create a Branch**:
+2. Make a branch:
 
    ```bash
    git checkout -b feature/your-feature-name
    ```
 
-3. **Make Changes**: Implement your feature or bug fix, and ensure code is well-documented.
-
-4. **Run Tests**: Verify that all tests pass.
-
-   ```bash
-   go test -race -v ./...
-   ```
-
-5. **Commit Changes**:
+3. Make your changes.
+4. Run the tests and the linter:
 
    ```bash
-   git add .
-   git commit -m "Describe your changes"
+   go test -race ./...
+   golangci-lint run ./...
    ```
 
-6. **Push to Your Fork**:
+5. If you changed the documentation or the API, check the examples:
+
+   ```bash
+   cd examples && go vet ./... && go run ./internal/checkdocs
+   ```
+
+6. If your change affects users, add a line to the `Unreleased` section of [CHANGELOG.md](CHANGELOG.md).
+7. Commit your changes. Write the subject in the imperative, with a maximum of 50 characters:
+
+   ```
+   Add sliding window limiter
+
+   Explain what the change does and why. Wrap lines at 72 characters.
+   ```
+
+8. Push the branch to your fork:
 
    ```bash
    git push origin feature/your-feature-name
    ```
 
-7. **Open a Pull Request**:
-
-   - Navigate to your fork on GitHub.
-   - Click on **New pull request**.
-   - Provide a clear title and description.
-   - Reference any related issues (e.g., `Closes #123`).
+9. On GitHub, open a pull request to the `main` branch. In the description, add the related issue, for example `Closes #123`.
 
 ---
 
-## Issue Reporting
+## Make a Release
 
-If you encounter a bug or have a feature request, please open an issue on the [GitHub repository](https://github.com/neelp03/throttlex/issues).
+Only maintainers make releases.
 
-- **Search Existing Issues**: Before opening a new issue, please check if it has already been reported.
+1. In [CHANGELOG.md](CHANGELOG.md), change the heading `## [Unreleased]` to `## [vX.Y.Z] - YYYY-MM-DD`.
+2. Commit the change to the `main` branch.
+3. Make a tag and push it:
 
-- **Provide Detailed Information**: Include steps to reproduce, expected vs. actual behavior, and any relevant logs or screenshots.
+   ```bash
+   git tag vX.Y.Z
+   git push origin vX.Y.Z
+   ```
+
+4. The release workflow runs the tests, makes the GitHub release with the notes from the changelog, and tells the Go module proxy about the version.
+
+> **NOTE:** The release fails if CHANGELOG.md has no section for the tag.
 
 ---
 
-## Code of Conduct
+## Report an Issue
 
-We are committed to fostering an open and welcoming environment. Please read and adhere to our [Code of Conduct](CODE_OF_CONDUCT.md).
+To report a security problem, read [SECURITY.md](SECURITY.md). Do not open a public issue.
+
+1. Search the [issues](https://github.com/neelp03/throttlex/issues). Make sure that nobody has reported the problem.
+2. Open a new issue.
+3. Give this information:
+   - The steps that cause the problem.
+   - The result that you expect.
+   - The result that you get.
+   - Your Go version and your ThrottleX version.
 
 ---
 
 ## License
 
-By contributing to Throttlex, you agree that your contributions will be licensed under the [Apache 2.0 License](LICENSE).
-
----
-
-Thank you for contributing to Throttlex!
-
----
+When you contribute to ThrottleX, you agree that your contributions have the [Apache 2.0 License](LICENSE).

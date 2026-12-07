@@ -1,0 +1,33 @@
+version: "2"
+
+linters:
+  enable:
+    - bodyclose
+    - errorlint
+    - gocritic
+    - gocyclo
+    - misspell
+    - revive
+    - unconvert
+    - usestdlibvars
+  settings:
+    gocyclo:
+      min-complexity: 15
+    misspell:
+      locale: US
+  exclusions:
+    presets:
+      - std-error-handling
+    paths:
+      - examples/internal/checkdocs/generated
+    rules:
+      # The example programs copy the documentation, which uses readable parameter names
+      - path: ^examples/[a-z]+/main\.go$
+        linters:
+          - revive
+        text: "unused-parameter|package-comments"
+
+formatters:
+  enable:
+    - gofmt
+    - goimports

@@ -1,158 +1,73 @@
 package store
 
 import (
+	"context"
+	"runtime"
 	"testing"
 	"time"
 )
 
-func TestMemoryStore_Increment(t *testing.T) {
-	memStore := NewMemoryStore()
-	key := "test_key"
-	expiration := time.Second
+func TestMemoryStore_StartsNoGoroutines(t *testing.T) {
+	s := NewMemoryStore()
+	before := runtime.NumGoroutine()
 
-	// First increment
-	count, err := memStore.Increment(key, 1, expiration)
-	if err != nil {
-		t.Fatalf("Increment failed: %v", err)
-	}
-	if count != 1 {
-		t.Errorf("Expected count 1, got %d", count)
-	}
-
-	// Second increment
-	count, err = memStore.Increment(key, 1, expiration)
-	if err != nil {
-		t.Fatalf("Increment failed: %v", err)
-	}
-	if count != 2 {
-		t.Errorf("Expected count 2, got %d", count)
+	// Before the fix, every TokenBucket and LeakyBucket write started a goroutine that slept for 24h
+	ctx := context.Background()
+	now := time.Now()
+	for range 1000 {
+		_, _, _ = s.Counter(ctx, "counter", 1, 1e9, time.Hour)
+		_, _ = s.SlidingWindow(ctx, "sliding", now, time.Hour, 1, 1e9)
+		_, _ = s.TokenBucket(ctx, "token", now, 1, 1e9, 1)
+		_, _ = s.LeakyBucket(ctx, "leaky", now, 1, 1e9, 1)
 	}
 
-	// Wait for expiration and check count reset
-	time.Sleep(expiration)
-	count, err = memStore.GetCounter(key)
-	if err != nil {
-		t.Fatalf("GetCounter failed: %v", err)
-	}
-	if count != 0 {
-		t.Errorf("Expected count 0 after expiration, got %d", count)
+	if added := runtime.NumGoroutine() - before; added > 0 {
+		t.Errorf("MemoryStore started %d goroutines", added)
 	}
 }
 
-func TestMemoryStore_AddTimestamp(t *testing.T) {
-	memStore := NewMemoryStore()
-	key := "test_key"
-	timestamp := time.Now().Unix()
-	expiration := 100 * time.Millisecond
+func TestMemoryStore_SlidingWindowDropsOldEntries(t *testing.T) {
+	s := NewMemoryStore()
+	t0 := time.Now()
 
-	// Add a timestamp with cleanup
-	err := memStore.addTimestampWithCleanup(key, timestamp, expiration, true)
-	if err != nil {
-		t.Fatalf("AddTimestamp failed: %v", err)
+	// Before the fix, timestamps were never removed, so memory grew with every request
+	for i := range 1000 {
+		_, _ = s.SlidingWindow(context.Background(), "key", t0.Add(time.Duration(i)*time.Second), time.Second, 1, 10)
 	}
 
-	// Verify timestamp exists
-	count, err := memStore.CountTimestamps(key, timestamp, timestamp)
-	if err != nil {
-		t.Fatalf("CountTimestamps failed: %v", err)
-	}
-	if count != 1 {
-		t.Errorf("Expected count 1, got %d", count)
-	}
-
-	// Wait for expiration and verify cleanup
-	time.Sleep(expiration + 10*time.Millisecond)
-	count, err = memStore.CountTimestamps(key, timestamp, timestamp)
-	if err != nil {
-		t.Fatalf("CountTimestamps failed after cleanup: %v", err)
-	}
-	if count != 0 {
-		t.Errorf("Expected count 0 after expiration, got %d", count)
+	if n := len(s.shard("key").slidingWindows.entries["key"].value); n > 1 {
+		t.Errorf("sliding window holds %d timestamps, want at most 1", n)
 	}
 }
 
-func TestMemoryStore_CountTimestamps(t *testing.T) {
-	memStore := NewMemoryStore()
-	key := "test_key"
-	start := time.Now().Unix()
-	timestamp1 := start + 1
-	timestamp2 := start + 2
-	expiration := time.Minute
+func TestMemoryStore_SweepsExpiredKeys(t *testing.T) {
+	s := NewMemoryStore()
+	ctx := context.Background()
+	t0 := time.Now()
 
-	// Add timestamps
-	_ = memStore.AddTimestamp(key, timestamp1, expiration)
-	_ = memStore.AddTimestamp(key, timestamp2, expiration)
-
-	// Verify timestamps count within range
-	count, err := memStore.CountTimestamps(key, start, timestamp2)
-	if err != nil {
-		t.Fatalf("CountTimestamps failed: %v", err)
-	}
-	if count != 2 {
-		t.Errorf("Expected count 2, got %d", count)
-	}
-}
-
-func TestMemoryStore_TokenBucket(t *testing.T) {
-	memStore := NewMemoryStore()
-	key := "test_token_bucket"
-	expiration := time.Second
-
-	// Set token bucket state
-	tokenState := &TokenBucketState{Tokens: 10, LastUpdateTime: time.Now().UnixNano()}
-	err := memStore.SetTokenBucket(key, tokenState, expiration)
-	if err != nil {
-		t.Fatalf("SetTokenBucket failed: %v", err)
+	for i := range 100 {
+		key := string(rune('a'+i%26)) + time.Duration(i).String()
+		_, _ = s.SlidingWindow(ctx, key, t0, time.Second, 1, 1)
+		_, _ = s.TokenBucket(ctx, key, t0, 1, 1, 1)
+		_, _ = s.LeakyBucket(ctx, key, t0, 1, 1, 1)
 	}
 
-	// Get token bucket state
-	state, err := memStore.GetTokenBucket(key)
-	if err != nil {
-		t.Fatalf("GetTokenBucket failed: %v", err)
-	}
-	if state.Tokens != tokenState.Tokens {
-		t.Errorf("Expected tokens %f, got %f", tokenState.Tokens, state.Tokens)
-	}
+	// One access after the keys have expired and sweepInterval has passed removes them all
+	later := t0.Add(2 * sweepInterval)
+	_, _ = s.SlidingWindow(ctx, "other", later, time.Second, 1, 1)
+	_, _ = s.TokenBucket(ctx, "other", later, 1, 1, 1)
+	_, _ = s.LeakyBucket(ctx, "other", later, 1, 1, 1)
 
-	// Wait for expiration and verify cleanup
-	time.Sleep(expiration + 10*time.Millisecond)
-	state, err = memStore.GetTokenBucket(key)
-	if err != nil {
-		t.Fatalf("GetTokenBucket failed after expiration: %v", err)
-	}
-	if state != nil {
-		t.Errorf("Expected nil state after expiration, got %v", state)
-	}
-}
-
-func TestMemoryStore_LeakyBucket(t *testing.T) {
-	memStore := NewMemoryStore()
-	key := "test_leaky_bucket"
-	expiration := time.Second
-
-	// Set leaky bucket state
-	leakyState := &LeakyBucketState{Queue: 5, LastLeakTime: time.Now()}
-	err := memStore.SetLeakyBucket(key, leakyState, expiration)
-	if err != nil {
-		t.Fatalf("SetLeakyBucket failed: %v", err)
-	}
-
-	// Get leaky bucket state
-	state, err := memStore.GetLeakyBucket(key)
-	if err != nil {
-		t.Fatalf("GetLeakyBucket failed: %v", err)
-	}
-	if state.Queue != leakyState.Queue {
-		t.Errorf("Expected queue %d, got %d", leakyState.Queue, state.Queue)
-	}
-
-	// Wait for expiration and verify cleanup
-	time.Sleep(expiration + 10*time.Millisecond)
-	state, err = memStore.GetLeakyBucket(key)
-	if err != nil {
-		t.Fatalf("GetLeakyBucket failed after expiration: %v", err)
-	}
-	if state != nil {
-		t.Errorf("Expected nil state after expiration, got %v", state)
+	// The key "other" is in one shard. The other shards had no operations, so
+	// they still hold their keys, but each key in the shard of "other" is gone.
+	sh := s.shard("other")
+	for name, n := range map[string]int{
+		"slidingWindows": sh.slidingWindows.len(),
+		"tokenBuckets":   sh.tokenBuckets.len(),
+		"leakyBuckets":   sh.leakyBuckets.len(),
+	} {
+		if n != 1 {
+			t.Errorf("%s holds %d keys after sweep, want 1", name, n)
+		}
 	}
 }
