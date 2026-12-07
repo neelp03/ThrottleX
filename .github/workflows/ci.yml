@@ -63,5 +63,7 @@ jobs:
       - name: Build
         run: go build ./...
 
+      # govulncheck needs a newer Go than the minimum version
       - name: Security Scan
+        if: matrix.go-version == 'stable'
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
