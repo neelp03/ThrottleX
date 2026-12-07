@@ -5,10 +5,12 @@ on:
     branches:
       - main
       - develop
+      - v2
   pull_request:
     branches:
       - main
       - develop
+      - v2
 
 jobs:
   build:
@@ -24,46 +26,34 @@ jobs:
 
     strategy:
       matrix:
-        go-version: ['1.24.x']
+        go-version: ['1.24.x', 'stable']
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v3
+        uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v4
+        uses: actions/setup-go@v7
         with:
           go-version: ${{ matrix.go-version }}
 
       - name: Install Dependencies
         run: go mod download
 
-      - name: Wait for Redis
-        run: |
-          for i in {1..10}; do
-            (echo > /dev/tcp/localhost/6379) >/dev/null 2>&1 && break
-            sleep 1
-          done
-
       - name: Run Linters
-        uses: golangci/golangci-lint-action@v3
+        uses: golangci/golangci-lint-action@v9
         with:
-          version: v1.54.2
+          version: v2.15
           args: --timeout=5m
 
       - name: Run Tests
         env:
           REDIS_ADDR: localhost:6379
-        run: go test -race -v ./...
-
-      - name: Run Benchmarks
-        run: go test -bench=. -run=^$ ./...
-
-      - name: Generate Coverage Report
-        run: go test -coverprofile=coverage.out ./...
+        run: go test -race -v -coverprofile=coverage.out ./...
 
       - name: Upload Coverage to Codecov
-        uses: codecov/codecov-action@v3
+        if: matrix.go-version == '1.24.x'
+        uses: codecov/codecov-action@v7
         with:
           files: coverage.out
           flags: unittests
@@ -74,4 +64,4 @@ jobs:
         run: go build ./...
 
       - name: Security Scan
-        run: go list -m all | go run golang.org/x/vuln/cmd/govulncheck@latest
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
