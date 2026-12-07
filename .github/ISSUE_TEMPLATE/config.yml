@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Documentation
+    url: https://github.com/neelp03/throttlex/tree/main/docs
+    about: Read the guides before you open an issue.
+  - name: Security problem
+    url: https://github.com/neelp03/throttlex/security
+    about: Report a security problem in private.
