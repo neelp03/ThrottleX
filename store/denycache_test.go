@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -62,5 +63,55 @@ func TestDenyCache_CounterNotCached(t *testing.T) {
 	}
 	if inner.calls != 3 {
 		t.Errorf("the other store got %d calls, want 3", inner.calls)
+	}
+}
+
+func TestDenyCache_RefundAndDeleteClearRejections(t *testing.T) {
+	inner := &countingStore{Store: NewMemoryStore()}
+	c := NewDenyCache(inner)
+	ctx := context.Background()
+	t0 := time.Now()
+
+	take := func(n int64) Result {
+		t.Helper()
+		r, err := c.TokenBucket(ctx, "key", t0, n, 2, 0.001)
+		if err != nil {
+			t.Fatalf("TokenBucket failed: %v", err)
+		}
+		return r
+	}
+
+	take(2)
+	if take(2).Allowed {
+		t.Fatal("a request above the limit was permitted")
+	}
+	// A refund goes to the other store and removes the kept rejection
+	take(-2)
+	if !take(2).Allowed {
+		t.Error("after a refund, the same request was rejected from the cache")
+	}
+
+	if take(2).Allowed {
+		t.Fatal("a request above the limit was permitted")
+	}
+	if err := c.Delete(ctx, "key"); err != nil {
+		t.Fatalf("Delete failed: %v", err)
+	}
+	if !take(2).Allowed {
+		t.Error("after Delete, the same request was rejected from the cache")
+	}
+}
+
+func TestDenyCache_MaxKeys(t *testing.T) {
+	c := NewDenyCache(NewMemoryStore(), WithMaxKeys(10))
+	ctx := context.Background()
+	now := time.Now()
+	for i := range 1000 {
+		key := "key-" + strconv.Itoa(i)
+		_, _ = c.TokenBucket(ctx, key, now, 1, 1, 0.001)
+		_, _ = c.TokenBucket(ctx, key, now, 1, 1, 0.001)
+	}
+	if n := c.denies.len(); n > 10 {
+		t.Errorf("the cache keeps %d rejections, want at most 10", n)
 	}
 }

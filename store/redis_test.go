@@ -77,6 +77,21 @@ func TestRedisStore_ClosedClient(t *testing.T) {
 	if _, err := s.GCRA(ctx, "key", now, 1, time.Second, 1); err == nil {
 		t.Error("GCRA: expected error from closed client")
 	}
+	if _, err := s.FixedWindow(ctx, "key", now, time.Second, 1, 1); err == nil {
+		t.Error("FixedWindow: expected error from closed client")
+	}
+	if _, err := s.SlidingWindowCounter(ctx, "key", now, time.Second, 1, 1); err == nil {
+		t.Error("SlidingWindowCounter: expected error from closed client")
+	}
+	if _, err := s.Acquire(ctx, "key", now, "lease", 1, 1, time.Second); err == nil {
+		t.Error("Acquire: expected error from closed client")
+	}
+	if err := s.Release(ctx, "key", "lease", 1); err == nil {
+		t.Error("Release: expected error from closed client")
+	}
+	if err := s.Delete(ctx, "key"); err == nil {
+		t.Error("Delete: expected error from closed client")
+	}
 }
 
 func TestRedisStore_KeysExpire(t *testing.T) {
@@ -103,7 +118,17 @@ func TestRedisStore_KeysExpire(t *testing.T) {
 		t.Fatalf("GCRA failed: %v", err)
 	}
 
-	for _, k := range []string{key + ":c", key + ":sw", key + ":tb", key + ":lb", key + ":gcra"} {
+	if _, err := s.FixedWindow(ctx, key+":fw", now, time.Minute, 1, 10); err != nil {
+		t.Fatalf("FixedWindow failed: %v", err)
+	}
+	if _, err := s.SlidingWindowCounter(ctx, key+":swc", now, 20*time.Second, 1, 10); err != nil {
+		t.Fatalf("SlidingWindowCounter failed: %v", err)
+	}
+	if _, err := s.Acquire(ctx, key+":cc", now, "lease", 1, 10, time.Minute); err != nil {
+		t.Fatalf("Acquire failed: %v", err)
+	}
+
+	for _, k := range []string{key + ":c", key + ":sw", key + ":tb", key + ":lb", key + ":gcra", key + ":fw", key + ":swc", key + ":cc"} {
 		ttl, err := client.PTTL(ctx, k).Result()
 		if err != nil {
 			t.Fatalf("PTTL failed: %v", err)
