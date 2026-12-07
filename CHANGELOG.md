@@ -20,7 +20,11 @@ This is a major version. The module path is now `github.com/neelp03/throttlex/v2
 - **`WithObserver`**: Calls a function after each request, for logs and metrics.
 - **OpenTelemetry metrics**: The package `otelmetrics` records the requests and the store time of each limiter.
 - **Deny cache**: `store.DenyCache` keeps rejections in local memory to decrease the load on Redis.
-- **Documentation**: The `docs` directory contains a getting started guide, the algorithms, middleware, operations, examples, the architecture and a migration guide. All documentation uses ASD-STE100 Simplified Technical English.
+- **Examples**: The `examples` directory contains programs for `net/http`, Redis, gRPC, chi, gin, echo, fiber and Prometheus. Each package also has examples on pkg.go.dev.
+- **Benchmarks**: The `benchmarks` directory compares ThrottleX with other libraries. Read `docs/benchmarks.md`.
+- **Fuzz tests**: Random sequences of requests check that no limiter goes above its limit, and that a request that waits for `RetryAfter` succeeds.
+- **Project files**: `SECURITY.md`, issue templates, Dependabot and a release workflow.
+- **Documentation**: The `docs` directory contains a getting started guide, the algorithms, middleware, operations, examples, benchmarks, the architecture and a migration guide. CI compiles all Go code in the documentation. All documentation uses ASD-STE100 Simplified Technical English.
 
 ### Changed
 - **Go version**: ThrottleX now needs Go 1.26 or later.
@@ -31,6 +35,7 @@ This is a major version. The module path is now `github.com/neelp03/throttlex/v2
 - **Store keys**: Each limiter type adds its own prefix to the store key, for example `throttlex:tb:`. Different limiter types can use the same store and the same key.
 - **`store.Store` interface**: Each algorithm is now one atomic method: `Counter`, `SlidingWindow`, `TokenBucket` and `LeakyBucket`. If you wrote your own store, update it.
 - **`Release`**: It runs also when its context is canceled.
+- **Memory store speed**: The memory store divides the keys into 64 shards, each with its own lock. With many goroutines, a request takes approximately 40 ns, not 410 ns.
 - **Tests**: The tests do not need a Redis server. They use miniredis if `REDIS_ADDR` is not set. The limiter tests use a fake clock, so they run in seconds.
 
 ### Removed
@@ -47,6 +52,9 @@ This is a major version. The module path is now `github.com/neelp03/throttlex/v2
 - **Key collisions**: Different limiter types used the same store key for the same client key.
 - **Short Redis expiration**: An expiration shorter than one second became `EXPIRE 0`. Redis then removed the key immediately.
 - **Counters**: A counter could go below zero.
+- **GCRA rate**: The interval between units was rounded down. Thus, the limiter permitted a rate that was slightly more than the limit. Now the interval is rounded up.
+- **`RetryAfter` of buckets**: Because of floating point calculations, a request that waited for its `RetryAfter` could still be rejected. Now the calculations have a very small tolerance.
+- **Deny cache**: After a smaller request for a key was permitted, the deny cache could give a `RetryAfter` that was too early. Now it removes the kept rejection of the key.
 - **Factory**: On an error, the factory returned an interface that contained a nil pointer. The interface was not equal to `nil`.
 
 ## [v1.0.0-rc2] - 2024-10-30

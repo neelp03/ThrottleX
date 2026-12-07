@@ -113,13 +113,26 @@ For more information, read [Rate-Limiting Algorithms](docs/algorithms.md).
 
 ---
 
+## Performance
+
+| Case | ThrottleX | Other libraries |
+|---|---|---|
+| Redis, permitted request | 143 µs | 140–150 µs (`redis_rate`, `ulule/limiter`) |
+| Redis, rejected request, with the deny cache | **0.17 µs** | 142 µs (`redis_rate`) |
+| Memory, many keys and goroutines | 39 ns | 12–44 ns (`sethvargo/go-limiter`, `x/time/rate`, `ulule/limiter`) |
+
+With Redis, ThrottleX has the same speed as other libraries. With the deny cache, a client that sends too many requests does not increase the load on Redis. For the full results and the test environment, read [Benchmarks](docs/benchmarks.md).
+
+---
+
 ## Documentation
 
 - [Getting Started](docs/getting-started.md): Install ThrottleX and make your first limiter.
 - [Rate-Limiting Algorithms](docs/algorithms.md): Learn how each limiter works and when to use it.
 - [Middleware](docs/middleware.md): Add rate limits to HTTP servers, web frameworks and gRPC servers.
 - [Operations](docs/operations.md): Fail open, decrease the load on Redis, and monitor the limiters.
-- [Examples](docs/examples.md): Read full programs.
+- [Examples](docs/examples.md): Read full programs. The [`examples`](examples) directory contains the same programs, ready to run.
+- [Benchmarks](docs/benchmarks.md): Compare ThrottleX with other libraries.
 - [Migrate to v2](docs/migrating-to-v2.md): Change your code from ThrottleX v1 to v2.
 - [Architecture](docs/architecture.md): Learn how the stores keep the limits correct.
 - [API Reference](https://pkg.go.dev/github.com/neelp03/throttlex/v2): Read the documentation for each type and function.

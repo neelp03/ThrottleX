@@ -11,6 +11,7 @@ Thank you for your help with ThrottleX. This guide tells how to set up the proje
 - [Code Rules](#code-rules)
 - [Documentation Rules](#documentation-rules)
 - [Send a Change](#send-a-change)
+- [Make a Release](#make-a-release)
 - [Report an Issue](#report-an-issue)
 - [License](#license)
 
@@ -92,6 +93,34 @@ Miniredis does not run the Lua scripts exactly as Redis does. Before you change 
 
 ---
 
+### Run the Fuzz Tests
+
+The fuzz tests send random sequences of requests to the limiters. They check that no limiter goes above its limit.
+
+```bash
+go test -run '^$' -fuzz FuzzLimiters -fuzztime 60s ./ratelimiter
+```
+
+If the fuzz test finds a problem, it writes the input to `ratelimiter/testdata/fuzz`. Add this file to your pull request. Then the input becomes a test.
+
+### Check the Examples and the Documentation
+
+The `examples` directory is a separate module. Each Go code block in the documentation must compile. Run these commands:
+
+```bash
+cd examples
+go vet ./...
+go run ./internal/checkdocs
+```
+
+To skip a code block, for example code of an old version, put the line `<!-- checkdocs:skip -->` before it.
+
+### Run the Benchmarks
+
+Read [Benchmarks](docs/benchmarks.md#run-the-benchmarks).
+
+---
+
 ## Code Rules
 
 - Follow [Effective Go](https://go.dev/doc/effective_go).
@@ -144,8 +173,14 @@ These rules apply to Markdown files and to doc comments in Go code.
    golangci-lint run ./...
    ```
 
-5. If your change affects users, add a line to the `Unreleased` section of [CHANGELOG.md](CHANGELOG.md).
-6. Commit your changes. Write the subject in the imperative, with a maximum of 50 characters:
+5. If you changed the documentation or the API, check the examples:
+
+   ```bash
+   cd examples && go vet ./... && go run ./internal/checkdocs
+   ```
+
+6. If your change affects users, add a line to the `Unreleased` section of [CHANGELOG.md](CHANGELOG.md).
+7. Commit your changes. Write the subject in the imperative, with a maximum of 50 characters:
 
    ```
    Add sliding window limiter
@@ -153,17 +188,38 @@ These rules apply to Markdown files and to doc comments in Go code.
    Explain what the change does and why. Wrap lines at 72 characters.
    ```
 
-7. Push the branch to your fork:
+8. Push the branch to your fork:
 
    ```bash
    git push origin feature/your-feature-name
    ```
 
-8. On GitHub, open a pull request to the `main` branch. In the description, add the related issue, for example `Closes #123`.
+9. On GitHub, open a pull request to the `main` branch. In the description, add the related issue, for example `Closes #123`.
+
+---
+
+## Make a Release
+
+Only maintainers make releases.
+
+1. In [CHANGELOG.md](CHANGELOG.md), change the heading `## [Unreleased]` to `## [vX.Y.Z] - YYYY-MM-DD`.
+2. Commit the change to the `main` branch.
+3. Make a tag and push it:
+
+   ```bash
+   git tag vX.Y.Z
+   git push origin vX.Y.Z
+   ```
+
+4. The release workflow runs the tests, makes the GitHub release with the notes from the changelog, and tells the Go module proxy about the version.
+
+> **NOTE:** The release fails if CHANGELOG.md has no section for the tag.
 
 ---
 
 ## Report an Issue
+
+To report a security problem, read [SECURITY.md](SECURITY.md). Do not open a public issue.
 
 1. Search the [issues](https://github.com/neelp03/throttlex/issues). Make sure that nobody has reported the problem.
 2. Open a new issue.
