@@ -1,0 +1,11 @@
+# The project coverage must not go down. The coverage of the changed lines
+# of a pull request is for information only, because small changes to
+# trivial code, for example deprecated functions, can make it low.
+coverage:
+  status:
+    project:
+      default:
+        threshold: 1%
+    patch:
+      default:
+        informational: true

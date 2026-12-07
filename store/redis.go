@@ -41,6 +41,20 @@ end
 local function str(x)
 	return string.format('%.17g', x)
 end
+-- score_at returns the score of the entry at index i of the sorted set, or ''.
+-- Redis returns ZRANGE WITHSCORES as {member, score}. Some servers, for
+-- example Dragonfly, return it as {{member, score}}.
+local function score_at(i)
+	local reply = redis.call('ZRANGE', KEYS[1], i, i, 'WITHSCORES')
+	local score = reply[2]
+	if type(reply[1]) == 'table' then
+		score = reply[1][2]
+	end
+	if score == nil then
+		return ''
+	end
+	return str(tonumber(score))
+end
 `
 
 var counterScript = redis.NewScript(`
@@ -97,10 +111,9 @@ elseif count + n <= limit then
 else
 	allowed = 0
 	local k = count + n - limit - 1
-	retry = redis.call('ZRANGE', KEYS[1], k, k, 'WITHSCORES')[2] or ''
+	retry = score_at(k)
 end
-local newest = redis.call('ZRANGE', KEYS[1], -1, -1, 'WITHSCORES')[2] or ''
-return {allowed, count, retry, newest, now_str}
+return {allowed, count, retry, score_at(-1), now_str}
 `)
 
 // ARGV: now, window (us), n, limit, epsilon

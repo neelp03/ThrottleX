@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -33,6 +34,44 @@ type step struct {
 	n       int
 	retry   bool
 	refund  bool // If the request is permitted, give it back at once
+}
+
+// propertyClock is a clock for the property tests. It moves with real time,
+// and Advance moves it forward. Redis expires keys in real time. If the clock
+// of the limiter were slower than real time, for example on a slow test
+// computer, Redis could remove a key that the limiter still needs.
+type propertyClock struct {
+	mu     sync.Mutex
+	base   time.Time
+	start  time.Time
+	offset time.Duration
+	last   time.Time
+}
+
+func newPropertyClock() *propertyClock {
+	return &propertyClock{base: time.Unix(1_700_000_000, 0), start: time.Now()}
+}
+
+// Now returns the time, in whole microseconds like the Redis store.
+func (c *propertyClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.last = c.base.Add(time.Since(c.start) + c.offset).Truncate(time.Microsecond)
+	return c.last
+}
+
+// Last returns the time of the last call to Now.
+func (c *propertyClock) Last() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.last
+}
+
+// Advance moves the clock forward by d.
+func (c *propertyClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.offset += d
 }
 
 // isWindow returns true if the policy uses Limit and Window.
@@ -78,13 +117,12 @@ func decodeScenario(data []byte) (scenario, bool) {
 // run sends the requests of the scenario to a new limiter on the store and checks the guarantees.
 func (sc scenario) run(t *testing.T, s store.Store) {
 	t.Helper()
-	clock := newFakeClock()
-	clock.now = time.Unix(1_700_000_000, 0) // Microsecond times, the same for all stores
+	clock := newPropertyClock()
 	config := Config{Policy: sc.policy, Capacity: sc.capacity, Rate: sc.rate}
 	if sc.isWindow() {
 		config = Config{Policy: sc.policy, Limit: sc.capacity, Window: sc.window}
 	}
-	l, err := New(s, config, withClock(clock), WithPrefix(fmt.Sprintf("prop-%d", rand.Int64())))
+	l, err := New(s, config, func(o *options) { o.now = clock.Now }, WithPrefix(fmt.Sprintf("prop-%d", rand.Int64())))
 	if err != nil {
 		t.Fatalf("New failed: %v", err)
 	}
@@ -126,7 +164,9 @@ func (sc scenario) run(t *testing.T, s store.Store) {
 		}
 
 		// Peek at the same time sees the same state
-		if p, err := limiter.Peek(context.Background(), "key"); err != nil || p.Remaining != r.Remaining {
+		at := clock.Last() // The time that AllowN used
+		// Peek is a little later. Without requests, the remaining units cannot decrease.
+		if p, err := limiter.Peek(context.Background(), "key"); err != nil || p.Remaining < r.Remaining {
 			t.Fatalf("Peek = %+v, %v; want %d remaining, at %s", p, err, r.Remaining, describe())
 		}
 
@@ -139,7 +179,7 @@ func (sc scenario) run(t *testing.T, s store.Store) {
 			refunded = true
 		}
 		if r.Allowed && !refunded {
-			allowed = append(allowed, allowedRequest{at: clock.Now(), n: n})
+			allowed = append(allowed, allowedRequest{at: at, n: n})
 		}
 		previous, previousN = r, n
 	}

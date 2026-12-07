@@ -190,7 +190,34 @@ func TestStore_Delete(t *testing.T) {
 func TestUnimplemented(t *testing.T) {
 	type myStore struct{ Unimplemented }
 	var s Store = myStore{}
-	if _, err := s.TokenBucket(context.Background(), "k", time.Now(), 1, 1, 1); !errors.Is(err, ErrNotSupported) {
-		t.Errorf("error = %v, want ErrNotSupported", err)
+	ctx, now := context.Background(), time.Now()
+	errs := map[string]error{}
+	_, _, errs["Counter"] = s.Counter(ctx, "k", 1, 1, time.Second)
+	_, errs["FixedWindow"] = s.FixedWindow(ctx, "k", now, time.Second, 1, 1)
+	_, errs["SlidingWindow"] = s.SlidingWindow(ctx, "k", now, time.Second, 1, 1)
+	_, errs["SlidingWindowCounter"] = s.SlidingWindowCounter(ctx, "k", now, time.Second, 1, 1)
+	_, errs["TokenBucket"] = s.TokenBucket(ctx, "k", now, 1, 1, 1)
+	_, errs["LeakyBucket"] = s.LeakyBucket(ctx, "k", now, 1, 1, 1)
+	_, errs["GCRA"] = s.GCRA(ctx, "k", now, 1, time.Second, 1)
+	_, errs["Acquire"] = s.Acquire(ctx, "k", now, "lease", 1, 1, time.Second)
+	errs["Release"] = s.Release(ctx, "k", "lease", 1)
+	errs["Delete"] = s.Delete(ctx, "k")
+	for name, err := range errs {
+		if !errors.Is(err, ErrNotSupported) {
+			t.Errorf("%s: error = %v, want ErrNotSupported", name, err)
+		}
+	}
+}
+
+func TestWrappers_Counter(t *testing.T) {
+	// The deprecated Counter goes through the wrappers to the other store
+	for name, s := range map[string]Store{
+		"DenyCache":      NewDenyCache(NewMemoryStore()),
+		"CircuitBreaker": NewCircuitBreaker(NewMemoryStore(), BreakerConfig{}),
+	} {
+		allowed, value, err := s.Counter(context.Background(), "k", 2, 5, time.Minute)
+		if err != nil || !allowed || value != 2 {
+			t.Errorf("%s: Counter = %v, %d, %v; want true, 2", name, allowed, value, err)
+		}
 	}
 }
