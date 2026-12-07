@@ -73,8 +73,8 @@ if now > last then
 	last_str = ARGV[1]
 end
 local allowed = 0
-if tokens >= n then
-	tokens = tokens - n
+if tokens + tonumber(ARGV[6]) >= n then
+	tokens = math.max(0, tokens - n)
 	allowed = 1
 end
 local tokens_str = string.format('%.17g', tokens)
@@ -102,8 +102,8 @@ if now > last then
 	last_str = ARGV[1]
 end
 local allowed = 0
-if level + n <= capacity then
-	level = level + n
+if level + n <= capacity + tonumber(ARGV[6]) then
+	level = math.min(capacity, level + n)
 	allowed = 1
 end
 local level_str = string.format('%.17g', level)
@@ -188,7 +188,7 @@ func (r *RedisStore) SlidingWindow(ctx context.Context, key string, now time.Tim
 // removes n tokens if the bucket has them.
 func (r *RedisStore) TokenBucket(ctx context.Context, key string, now time.Time, n int64, capacity, rate float64) (Result, error) {
 	reply, err := r.run(ctx, tokenBucketScript, key, 2,
-		now.UnixMicro(), n, capacity, rate, milliseconds(bucketTTL(capacity, rate)))
+		now.UnixMicro(), n, capacity, rate, milliseconds(bucketTTL(capacity, rate)), epsilon)
 	if err != nil {
 		return Result{}, err
 	}
@@ -203,7 +203,7 @@ func (r *RedisStore) TokenBucket(ctx context.Context, key string, now time.Time,
 // adds n units if the bucket has space for them.
 func (r *RedisStore) LeakyBucket(ctx context.Context, key string, now time.Time, n int64, capacity, rate float64) (Result, error) {
 	reply, err := r.run(ctx, leakyBucketScript, key, 2,
-		now.UnixMicro(), n, capacity, rate, milliseconds(bucketTTL(capacity, rate)))
+		now.UnixMicro(), n, capacity, rate, milliseconds(bucketTTL(capacity, rate)), epsilon)
 	if err != nil {
 		return Result{}, err
 	}
@@ -217,8 +217,12 @@ func (r *RedisStore) LeakyBucket(ctx context.Context, key string, now time.Time,
 // GCRA moves the theoretical arrival time of the key forward by n intervals,
 // if the result is not more than burst intervals after now.
 func (r *RedisStore) GCRA(ctx context.Context, key string, now time.Time, n int64, interval time.Duration, burst int64) (Result, error) {
-	// Round the interval to microseconds, the unit of times in the scripts
-	interval = max(time.Microsecond, interval.Round(time.Microsecond))
+	// Round the interval up to microseconds, the unit of times in the scripts.
+	// Rounding down would permit a rate that is slightly higher than the limit.
+	if r := interval % time.Microsecond; r != 0 {
+		interval += time.Microsecond - r
+	}
+	interval = max(time.Microsecond, interval)
 	reply, err := r.run(ctx, gcraScript, key, 2, now.UnixMicro(), n, interval.Microseconds(), burst)
 	if err != nil {
 		return Result{}, err

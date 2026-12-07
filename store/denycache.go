@@ -16,7 +16,9 @@ import (
 //
 // DenyCache does not change the limits. Before RetryAfter ends, the request
 // cannot succeed: other processes can only use more units, they cannot add units.
-// For the same reason, RetryAfter and ResetAfter in a kept rejection can be
+// When a request for a key is permitted, DenyCache removes the kept rejection
+// of the key, because the request used units. But other processes can also
+// use units. Thus, RetryAfter and ResetAfter in a kept rejection can be
 // shorter than the values that the other store would give now.
 //
 // DenyCache does not keep the rejections of Counter, because a Concurrency
@@ -92,8 +94,20 @@ func (c *DenyCache) do(key string, now time.Time, n int64, op func() (Result, er
 	}
 
 	r, err := op()
-	if err != nil || r.Allowed || r.RetryAfter <= 0 {
+	if err != nil {
 		return r, err
+	}
+	if r.Allowed {
+		// The request used units, so a kept rejection of the key has a RetryAfter that is too early
+		if ok {
+			c.mu.Lock()
+			c.denies.delete(key)
+			c.mu.Unlock()
+		}
+		return r, nil
+	}
+	if r.RetryAfter <= 0 {
+		return r, nil
 	}
 
 	retryAt := now.Add(r.RetryAfter)

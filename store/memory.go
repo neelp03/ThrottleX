@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"hash/maphash"
 	"math"
 	"slices"
 	"sync"
@@ -15,8 +16,19 @@ const sweepInterval = time.Minute
 // Use it when only one process does rate limiting.
 //
 // MemoryStore does not start goroutines. It removes expired data during
-// normal operations. It is safe for concurrent use.
+// normal operations. It is safe for concurrent use. It divides the keys into
+// shards with their own locks, so that requests for different keys seldom
+// wait for each other.
 type MemoryStore struct {
+	seed   maphash.Seed
+	shards [memoryShards]memoryShard
+}
+
+// memoryShards is the number of shards of a MemoryStore. It must be a power of two.
+const memoryShards = 64
+
+// memoryShard contains the data of some of the keys of a MemoryStore.
+type memoryShard struct {
 	mu             sync.Mutex
 	counters       expiringMap[int64]
 	slidingWindows expiringMap[[]time.Time]
@@ -37,13 +49,22 @@ type leakyBucketState struct {
 
 // NewMemoryStore makes an empty MemoryStore.
 func NewMemoryStore() *MemoryStore {
-	return &MemoryStore{
-		counters:       newExpiringMap[int64](),
-		slidingWindows: newExpiringMap[[]time.Time](),
-		tokenBuckets:   newExpiringMap[tokenBucketState](),
-		leakyBuckets:   newExpiringMap[leakyBucketState](),
-		gcra:           newExpiringMap[time.Time](),
+	s := &MemoryStore{seed: maphash.MakeSeed()}
+	for i := range s.shards {
+		s.shards[i] = memoryShard{
+			counters:       newExpiringMap[int64](),
+			slidingWindows: newExpiringMap[[]time.Time](),
+			tokenBuckets:   newExpiringMap[tokenBucketState](),
+			leakyBuckets:   newExpiringMap[leakyBucketState](),
+			gcra:           newExpiringMap[time.Time](),
+		}
 	}
+	return s
+}
+
+// shard returns the shard that contains the key.
+func (s *MemoryStore) shard(key string) *memoryShard {
+	return &s.shards[maphash.String(s.seed, key)&(memoryShards-1)]
 }
 
 // Counter adds delta to the counter of the key if the new value is not more than limit.
@@ -51,16 +72,17 @@ func (s *MemoryStore) Counter(ctx context.Context, key string, delta, limit int6
 	if err := ctx.Err(); err != nil {
 		return false, 0, err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	sh := s.shard(key)
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
 
 	now := time.Now()
-	value, _, _ := s.counters.get(key, now)
+	value, _, _ := sh.counters.get(key, now)
 	if delta > 0 && value+delta > limit {
 		return false, value, nil
 	}
 	value = max(0, value+delta)
-	s.counters.set(key, value, now.Add(ttl))
+	sh.counters.set(key, value, now.Add(ttl))
 	return true, value, nil
 }
 
@@ -69,10 +91,11 @@ func (s *MemoryStore) SlidingWindow(ctx context.Context, key string, now time.Ti
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	sh := s.shard(key)
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
 
-	entries, expiresAt, _ := s.slidingWindows.get(key, now)
+	entries, expiresAt, _ := sh.slidingWindows.get(key, now)
 
 	// Remove the entries that have left the window. The entries are in time order.
 	entries = entries[firstAfter(entries, now.Add(-window)):]
@@ -86,7 +109,7 @@ func (s *MemoryStore) SlidingWindow(ctx context.Context, key string, now time.Ti
 	} else {
 		retryEntry = entries[int64(len(entries))+n-limit-1]
 	}
-	s.slidingWindows.set(key, entries, expiresAt)
+	sh.slidingWindows.set(key, entries, expiresAt)
 
 	count := int64(len(entries))
 	var newest time.Time
@@ -113,10 +136,11 @@ func (s *MemoryStore) TokenBucket(ctx context.Context, key string, now time.Time
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	sh := s.shard(key)
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
 
-	state, _, exists := s.tokenBuckets.get(key, now)
+	state, _, exists := sh.tokenBuckets.get(key, now)
 	if !exists {
 		state = tokenBucketState{tokens: capacity, lastUpdate: now}
 	}
@@ -127,11 +151,11 @@ func (s *MemoryStore) TokenBucket(ctx context.Context, key string, now time.Time
 		state.lastUpdate = now
 	}
 
-	allowed := state.tokens >= float64(n)
+	allowed := state.tokens+epsilon >= float64(n)
 	if allowed {
-		state.tokens -= float64(n)
+		state.tokens = max(0, state.tokens-float64(n))
 	}
-	s.tokenBuckets.set(key, state, now.Add(bucketTTL(capacity, rate)))
+	sh.tokenBuckets.set(key, state, now.Add(bucketTTL(capacity, rate)))
 	return tokenBucketResult(allowed, state.tokens, n, capacity, rate), nil
 }
 
@@ -141,10 +165,11 @@ func (s *MemoryStore) LeakyBucket(ctx context.Context, key string, now time.Time
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	sh := s.shard(key)
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
 
-	state, _, exists := s.leakyBuckets.get(key, now)
+	state, _, exists := sh.leakyBuckets.get(key, now)
 	if !exists {
 		state = leakyBucketState{lastLeak: now}
 	}
@@ -155,11 +180,11 @@ func (s *MemoryStore) LeakyBucket(ctx context.Context, key string, now time.Time
 		state.lastLeak = now
 	}
 
-	allowed := state.level+float64(n) <= capacity
+	allowed := state.level+float64(n) <= capacity+epsilon
 	if allowed {
-		state.level += float64(n)
+		state.level = min(capacity, state.level+float64(n))
 	}
-	s.leakyBuckets.set(key, state, now.Add(bucketTTL(capacity, rate)))
+	sh.leakyBuckets.set(key, state, now.Add(bucketTTL(capacity, rate)))
 	return leakyBucketResult(allowed, state.level, n, capacity, rate), nil
 }
 
@@ -169,10 +194,11 @@ func (s *MemoryStore) GCRA(ctx context.Context, key string, now time.Time, n int
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	sh := s.shard(key)
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
 
-	tat, _, _ := s.gcra.get(key, now)
+	tat, _, _ := sh.gcra.get(key, now)
 	if tat.Before(now) {
 		tat = now
 	}
@@ -181,7 +207,7 @@ func (s *MemoryStore) GCRA(ctx context.Context, key string, now time.Time, n int
 		return gcraResult(false, tat, now, n, interval, burst), nil
 	}
 	// After the theoretical arrival time, a missing key is the same as a new key
-	s.gcra.set(key, newTAT, newTAT)
+	sh.gcra.set(key, newTAT, newTAT)
 	return gcraResult(true, newTAT, now, n, interval, burst), nil
 }
 
@@ -209,6 +235,11 @@ func (m *expiringMap[V]) get(key string, now time.Time) (value V, expiresAt time
 		return zero, time.Time{}, false
 	}
 	return e.value, e.expiresAt, true
+}
+
+// delete removes the entry for key.
+func (m *expiringMap[V]) delete(key string) {
+	delete(m.entries, key)
 }
 
 // set stores value for key. An existing expiration is never moved earlier, so a

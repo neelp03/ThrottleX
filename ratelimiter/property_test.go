@@ -1,0 +1,201 @@
+package ratelimiter
+
+import (
+	"context"
+	"fmt"
+	"math/rand/v2"
+	"testing"
+	"time"
+
+	"github.com/alicebob/miniredis/v2"
+	"github.com/neelp03/throttlex/v2/store"
+	"github.com/redis/go-redis/v9"
+)
+
+// These tests check the guarantees of the limiters for random sequences of
+// requests: the limits are never exceeded, the result values are consistent,
+// and a request that waits for RetryAfter succeeds.
+
+// scenario is a limiter configuration and a sequence of requests.
+type scenario struct {
+	policy   Policy
+	capacity int           // The limit or the capacity
+	rate     float64       // Units each second, for buckets and GCRA
+	window   time.Duration // For windows
+	steps    []step
+}
+
+// step is one request. If retry is set and the previous request was rejected,
+// the step waits for the RetryAfter of the previous request and repeats it.
+type step struct {
+	advance time.Duration
+	n       int
+	retry   bool
+}
+
+// allowedRequest is a request that the limiter permitted.
+type allowedRequest struct {
+	at time.Time
+	n  int
+}
+
+var (
+	propertyRates   = []float64{0.5, 1, 3, 10, 250}
+	propertyWindows = []time.Duration{100 * time.Millisecond, time.Second, 3 * time.Second}
+	propertyPolicy  = []Policy{FixedWindowPolicy, SlidingWindowPolicy, TokenBucketPolicy, LeakyBucketPolicy, GCRAPolicy}
+)
+
+// decodeScenario makes a scenario from bytes. Each step uses three bytes.
+func decodeScenario(data []byte) (scenario, bool) {
+	if len(data) < 4 {
+		return scenario{}, false
+	}
+	sc := scenario{
+		policy:   propertyPolicy[int(data[0])%len(propertyPolicy)],
+		capacity: 1 + int(data[1])%8,
+		rate:     propertyRates[int(data[2])%len(propertyRates)],
+		window:   propertyWindows[int(data[3])%len(propertyWindows)],
+	}
+	for i := 4; i+2 < len(data) && len(sc.steps) < 200; i += 3 {
+		sc.steps = append(sc.steps, step{
+			// From 0 to about 2.4 seconds, with small steps near 0
+			advance: time.Duration(data[i]) * time.Duration(data[i+1]) * 37 * time.Microsecond,
+			n:       1 + int(data[i+2]&0x7f)%sc.capacity,
+			retry:   data[i+2]&0x80 != 0,
+		})
+	}
+	return sc, true
+}
+
+// run sends the requests of the scenario to a new limiter on the store and checks the guarantees.
+func (sc scenario) run(t *testing.T, s store.Store) {
+	t.Helper()
+	clock := newFakeClock()
+	clock.now = time.Unix(1_700_000_000, 0) // Microsecond times, the same for all stores
+	limiter, err := New(s, Config{
+		Policy: sc.policy, Limit: sc.capacity, Window: sc.window,
+		Capacity: sc.capacity, Rate: sc.rate,
+	}, withClock(clock), WithPrefix(fmt.Sprintf("prop-%d", rand.Int64())))
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+
+	var allowed []allowedRequest
+	var previous Result
+	previousN := 0
+	for i, st := range sc.steps {
+		n := st.n
+		retrying := st.retry && previousN > 0 && !previous.Allowed
+		if retrying {
+			clock.Advance(previous.RetryAfter)
+			n = previousN
+		} else {
+			clock.Advance(st.advance)
+		}
+
+		r, err := limiter.AllowN(context.Background(), "key", n)
+		if err != nil {
+			t.Fatalf("step %d: AllowN failed: %v", i, err)
+		}
+		describe := func() string { return fmt.Sprintf("step %d (%+v, n=%d): %+v", i, sc, n, r) }
+
+		if r.Limit != int64(sc.capacity) || r.Remaining < 0 || r.Remaining > r.Limit {
+			t.Fatalf("Limit or Remaining is not valid at %s", describe())
+		}
+		if r.Allowed != (r.RetryAfter == 0) {
+			t.Fatalf("RetryAfter must be zero only for a permitted request, at %s", describe())
+		}
+		if r.ResetAfter < 0 {
+			t.Fatalf("ResetAfter is negative at %s", describe())
+		}
+		if retrying && !r.Allowed {
+			t.Fatalf("a request after RetryAfter %v was rejected, at %s", previous.RetryAfter, describe())
+		}
+
+		if r.Allowed {
+			allowed = append(allowed, allowedRequest{at: clock.Now(), n: n})
+		}
+		previous, previousN = r, n
+	}
+
+	sc.checkLimit(t, allowed)
+}
+
+// checkLimit checks that the permitted requests are in the limit of the policy.
+func (sc scenario) checkLimit(t *testing.T, allowed []allowedRequest) {
+	t.Helper()
+	switch sc.policy {
+	case FixedWindowPolicy:
+		perWindow := map[int64]int{}
+		for _, a := range allowed {
+			w := a.at.UnixNano() / sc.window.Nanoseconds()
+			if perWindow[w] += a.n; perWindow[w] > sc.capacity {
+				t.Fatalf("%+v: window %d has %d units", sc, w, perWindow[w])
+			}
+		}
+	case SlidingWindowPolicy:
+		for j := range allowed {
+			sum := 0
+			for i := j; i >= 0 && allowed[j].at.Sub(allowed[i].at) < sc.window; i-- {
+				sum += allowed[i].n
+			}
+			if sum > sc.capacity {
+				t.Fatalf("%+v: %d units in one window that ends at request %d", sc, sum, j)
+			}
+		}
+	default:
+		// A bucket permits at most capacity + rate × time in any interval
+		for i := range allowed {
+			sum := 0
+			for j := i; j < len(allowed); j++ {
+				sum += allowed[j].n
+				bound := float64(sc.capacity) + sc.rate*allowed[j].at.Sub(allowed[i].at).Seconds()
+				if float64(sum) > bound+1e-6 {
+					t.Fatalf("%+v: %d units from request %d to %d, the bound is %.3f", sc, sum, i, j, bound)
+				}
+			}
+		}
+	}
+}
+
+func FuzzLimiters(f *testing.F) {
+	f.Add([]byte{0, 3, 1, 1, 10, 10, 0x81, 0, 0, 0x82, 200, 3, 1})
+	f.Add([]byte{1, 4, 2, 0, 1, 1, 1, 0, 0, 0x81, 50, 50, 2, 0, 0, 0x83})
+	f.Add([]byte{2, 7, 3, 2, 0, 0, 3, 0, 0, 0x84, 9, 9, 1, 255, 255, 5})
+	f.Add([]byte{3, 5, 0, 1, 2, 2, 4, 0, 0, 0x85, 100, 2, 1, 0, 0, 0x81})
+	f.Add([]byte{4, 8, 4, 0, 1, 1, 7, 0, 0, 0x87, 1, 1, 1, 0, 0, 0x81, 30, 30, 3})
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		sc, ok := decodeScenario(data)
+		if !ok {
+			t.Skip()
+		}
+		sc.run(t, store.NewMemoryStore())
+	})
+}
+
+func TestLimiterProperties(t *testing.T) {
+	mr := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+
+	stores := map[string]store.Store{
+		"Memory":    store.NewMemoryStore(),
+		"Redis":     store.NewRedisStore(client),
+		"DenyCache": store.NewDenyCache(store.NewRedisStore(client)),
+	}
+	for name, s := range stores {
+		t.Run(name, func(t *testing.T) {
+			for seed := range uint64(40) {
+				rng := rand.New(rand.NewPCG(seed, 0))
+				data := make([]byte, 4+3*60)
+				for i := range data {
+					data[i] = byte(rng.Uint32())
+				}
+				data[0] = byte(seed) // Test each policy the same number of times
+				sc, _ := decodeScenario(data)
+				sc.run(t, s)
+			}
+		})
+	}
+}

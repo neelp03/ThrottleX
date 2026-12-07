@@ -129,22 +129,27 @@ func (b *base) allow(ctx context.Context, key string, n int, limit int64, op fun
 		return Result{}, err
 	}
 
-	start := time.Now()
-	r, err := op(storeKey, b.now())
-	event := Event{Policy: b.policy, Prefix: b.prefix, Key: key, N: n, Err: err, Duration: time.Since(start)}
+	now := b.now()
+	r, err := op(storeKey, now)
+	failedOpen := false
 	if err != nil {
 		r = Result{}
 		// Do not hide the error if the caller has stopped waiting for the request
 		if b.failOpen && ctx.Err() == nil {
 			r = Result{Allowed: true, Limit: limit, Remaining: limit - int64(n)}
-			err = nil
-			event.FailedOpen = true
+			failedOpen = true
 		}
 	}
-	event.Result = r
 
-	for _, observe := range b.observers {
-		observe(ctx, event)
+	if len(b.observers) > 0 {
+		// Read the clock again only if an observer needs the duration
+		event := Event{Policy: b.policy, Prefix: b.prefix, Key: key, N: n, Result: r, Err: err, FailedOpen: failedOpen, Duration: time.Since(now)}
+		for _, observe := range b.observers {
+			observe(ctx, event)
+		}
+	}
+	if failedOpen {
+		return r, nil
 	}
 	return r, err
 }

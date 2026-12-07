@@ -3,6 +3,7 @@ package ratelimiter
 import (
 	"context"
 	"errors"
+	"math"
 	"time"
 
 	"github.com/neelp03/throttlex/v2/store"
@@ -30,7 +31,8 @@ func NewGCRA(s store.Store, capacity int, rate float64, opts ...Option) (*GCRA, 
 	if rate <= 0 {
 		return nil, errors.New("ratelimiter: rate must be greater than zero")
 	}
-	interval := time.Duration(float64(time.Second) / rate)
+	// Round up, so that the limiter is never faster than the rate
+	interval := time.Duration(math.Ceil(float64(time.Second) / rate))
 	if interval <= 0 {
 		return nil, errors.New("ratelimiter: rate is too high")
 	}

@@ -3,6 +3,7 @@ package ratelimiter
 import (
 	"context"
 	"errors"
+	"math"
 	"runtime"
 	"strings"
 	"testing"
@@ -84,7 +85,7 @@ func TestLimiters_InvalidParameters(t *testing.T) {
 		"LeakyBucket store":      func() error { _, err := NewLeakyBucket(nil, 1, 1); return err },
 		"GCRA capacity":          func() error { _, err := NewGCRA(s, 0, 1); return err },
 		"GCRA rate":              func() error { _, err := NewGCRA(s, 1, 0); return err },
-		"GCRA rate too high":     func() error { _, err := NewGCRA(s, 1, 1e10); return err },
+		"GCRA rate infinite":     func() error { _, err := NewGCRA(s, 1, math.Inf(1)); return err },
 		"GCRA store":             func() error { _, err := NewGCRA(nil, 1, 1); return err },
 		"Concurrency limit":      func() error { _, err := NewConcurrency(s, 0); return err },
 		"Concurrency store":      func() error { _, err := NewConcurrency(nil, 1); return err },
@@ -187,4 +188,18 @@ func typeName(l Limiter) string {
 		return "Concurrency"
 	}
 	return "unknown"
+}
+
+func FuzzValidateKey(f *testing.F) {
+	for _, key := range []string{"user1", "2001:db8::1", "", "a\nb", strings.Repeat("x", 300), "ключ"} {
+		f.Add(key)
+	}
+	f.Fuzz(func(t *testing.T, key string) {
+		valid := key != "" && len(key) <= maxKeyLength && !strings.ContainsFunc(key, func(r rune) bool {
+			return r < 0x20 || r == 0x7f
+		})
+		if err := validateKey(key); (err == nil) != valid {
+			t.Errorf("validateKey(%q) = %v, want valid = %v", key, err, valid)
+		}
+	})
 }

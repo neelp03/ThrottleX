@@ -53,6 +53,11 @@ type Store interface {
 	GCRA(ctx context.Context, key string, now time.Time, n int64, interval time.Duration, burst int64) (Result, error)
 }
 
+// epsilon is the tolerance of bucket calculations, in units. Floating point
+// calculations can give 0.9999999999 units instead of 1 unit. Without the
+// tolerance, a request that waits for its RetryAfter can still be rejected.
+const epsilon = 1e-9
+
 // bucketTTL returns the time to keep the data of a bucket. This is the time
 // for an empty token bucket to fill, or for a full leaky bucket to become
 // empty, plus one second. After this time, a new bucket has the same state.
@@ -65,7 +70,7 @@ func bucketTTL(capacity, rate float64) time.Duration {
 func tokenBucketResult(allowed bool, tokens float64, n int64, capacity, rate float64) Result {
 	r := Result{
 		Allowed:    allowed,
-		Remaining:  int64(math.Floor(tokens)),
+		Remaining:  int64(math.Floor(tokens + epsilon)),
 		ResetAfter: seconds((capacity - tokens) / rate),
 	}
 	if !allowed {
@@ -79,7 +84,7 @@ func tokenBucketResult(allowed bool, tokens float64, n int64, capacity, rate flo
 func leakyBucketResult(allowed bool, level float64, n int64, capacity, rate float64) Result {
 	r := Result{
 		Allowed:    allowed,
-		Remaining:  int64(math.Floor(capacity - level)),
+		Remaining:  int64(math.Floor(capacity - level + epsilon)),
 		ResetAfter: seconds(level / rate),
 	}
 	if !allowed {

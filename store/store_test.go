@@ -294,7 +294,7 @@ func TestStore_Atomicity(t *testing.T) {
 	)
 
 	ops := map[string]func(s Store, key string, now time.Time) (bool, error){
-		"Counter": func(s Store, key string, now time.Time) (bool, error) {
+		"Counter": func(s Store, key string, _ time.Time) (bool, error) {
 			allowed, _, err := s.Counter(context.Background(), key, 1, capacity, time.Minute)
 			return allowed, err
 		},

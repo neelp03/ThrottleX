@@ -35,7 +35,7 @@ func TestMemoryStore_SlidingWindowDropsOldEntries(t *testing.T) {
 		_, _ = s.SlidingWindow(context.Background(), "key", t0.Add(time.Duration(i)*time.Second), time.Second, 1, 10)
 	}
 
-	if n := len(s.slidingWindows.entries["key"].value); n > 1 {
+	if n := len(s.shard("key").slidingWindows.entries["key"].value); n > 1 {
 		t.Errorf("sliding window holds %d timestamps, want at most 1", n)
 	}
 }
@@ -58,10 +58,13 @@ func TestMemoryStore_SweepsExpiredKeys(t *testing.T) {
 	_, _ = s.TokenBucket(ctx, "other", later, 1, 1, 1)
 	_, _ = s.LeakyBucket(ctx, "other", later, 1, 1, 1)
 
+	// The key "other" is in one shard. The other shards had no operations, so
+	// they still hold their keys, but each key in the shard of "other" is gone.
+	sh := s.shard("other")
 	for name, n := range map[string]int{
-		"slidingWindows": s.slidingWindows.len(),
-		"tokenBuckets":   s.tokenBuckets.len(),
-		"leakyBuckets":   s.leakyBuckets.len(),
+		"slidingWindows": sh.slidingWindows.len(),
+		"tokenBuckets":   sh.tokenBuckets.len(),
+		"leakyBuckets":   sh.leakyBuckets.len(),
 	} {
 		if n != 1 {
 			t.Errorf("%s holds %d keys after sweep, want 1", name, n)
