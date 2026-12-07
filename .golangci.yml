@@ -21,6 +21,10 @@ linters:
     paths:
       - examples/internal/checkdocs/generated
     rules:
+      # Table tests and property tests are long by design
+      - path: _test\.go$
+        linters:
+          - gocyclo
       # The example programs copy the documentation, which uses readable parameter names
       - path: ^examples/[a-z]+/main\.go$
         linters:

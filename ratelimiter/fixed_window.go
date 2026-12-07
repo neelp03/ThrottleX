@@ -3,7 +3,7 @@ package ratelimiter
 import (
 	"context"
 	"errors"
-	"strconv"
+	"fmt"
 	"time"
 
 	"github.com/neelp03/throttlex/v2/store"
@@ -15,15 +15,12 @@ import (
 //
 // A client can make up to two times the limit in a short period: at the end
 // of one window and at the start of the next window. If this is a problem,
-// use a SlidingWindow.
+// use a SlidingWindowCounter or a SlidingWindow.
 //
-// The limiter selects the window with the local clock, also with a
-// store.RedisStore. If the clocks of your computers are not synchronized,
-// the windows start at different times on each computer.
+// With a store.RedisStore, the window starts at the same time for all
+// processes, because the store uses the clock of the Redis server.
 type FixedWindow struct {
 	base
-	limit  int64
-	window time.Duration
 }
 
 // NewFixedWindow makes a FixedWindow limiter. It permits limit units in each
@@ -35,30 +32,42 @@ func NewFixedWindow(s store.Store, limit int, window time.Duration, opts ...Opti
 	if window <= 0 {
 		return nil, errors.New("ratelimiter: window must be greater than zero")
 	}
-	b, err := newBase(s, FixedWindowPolicy, "fw", opts)
+	b, err := newBase(s, FixedWindowPolicy, "fw", fmt.Sprintf("%d/%s", limit, window), int64(limit), opts,
+		func(ctx context.Context, storeKey string, now time.Time, n int64) (Result, error) {
+			r, err := s.FixedWindow(ctx, storeKey, now, window, n, int64(limit))
+			return result(r, int64(limit)), err
+		})
 	if err != nil {
 		return nil, err
 	}
-	return &FixedWindow{base: b, limit: int64(limit), window: window}, nil
+	return &FixedWindow{base: b}, nil
 }
 
 // Allow records one request for the key.
 func (l *FixedWindow) Allow(ctx context.Context, key string) (Result, error) {
-	return l.AllowN(ctx, key, 1)
+	return l.allowN(ctx, key, 1)
 }
 
-// AllowN records a request that uses n units for the key, if the current
-// window has n units. A rejected request does not use units.
+// AllowN records a request that uses n units for the key, if the current window has n units.
+// A rejected request does not use units.
 func (l *FixedWindow) AllowN(ctx context.Context, key string, n int) (Result, error) {
-	return l.allow(ctx, key, n, l.limit, func(storeKey string, now time.Time) (Result, error) {
-		windowNumber := now.UnixNano() / l.window.Nanoseconds()
-		resetAfter := time.Unix(0, (windowNumber+1)*l.window.Nanoseconds()).Sub(now)
+	return l.allowN(ctx, key, n)
+}
 
-		allowed, count, err := l.store.Counter(ctx, storeKey+":"+strconv.FormatInt(windowNumber, 10), int64(n), l.limit, resetAfter)
-		r := Result{Allowed: allowed, Limit: l.limit, Remaining: l.limit - count, ResetAfter: resetAfter}
-		if !allowed {
-			r.RetryAfter = resetAfter
-		}
-		return r, err
-	})
+// Peek returns the state of the key without a change. Allowed is true if a
+// request of one unit can succeed now. RetryAfter is zero.
+func (l *FixedWindow) Peek(ctx context.Context, key string) (Result, error) {
+	return l.peek(ctx, key)
+}
+
+// Refund gives back n units of the key, for example for a request that the
+// limiter permitted but that your application did not do. It runs also when
+// ctx is canceled.
+func (l *FixedWindow) Refund(ctx context.Context, key string, n int) error {
+	return l.refund(ctx, key, n)
+}
+
+// Reset removes the data of the key. Then the key has all of its units again.
+func (l *FixedWindow) Reset(ctx context.Context, key string) error {
+	return l.reset(ctx, key)
 }

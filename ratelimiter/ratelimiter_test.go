@@ -110,6 +110,27 @@ func TestLimiters_ShareStoreWithoutCollisions(t *testing.T) {
 	}
 }
 
+func TestLimiters_DifferentSettingsDoNotShareData(t *testing.T) {
+	// Before v2.1.0, two limiters of the same type with the default prefix
+	// used the same store keys, also with different settings
+	s := store.NewMemoryStore()
+	login, _ := NewTokenBucket(s, 1, 0.001)
+	api, _ := NewTokenBucket(s, 100, 10)
+	sameAsLogin, _ := NewTokenBucket(s, 1, 0.001)
+
+	expectAllowed(t, login, "user1", 1, true)
+	expectAllowed(t, login, "user1", 1, false)
+	expectAllowed(t, api, "user1", 100, true)
+	// The same settings share data, for example in two processes
+	expectAllowed(t, sameAsLogin, "user1", 1, false)
+}
+
+func TestWithPrefix_NoColon(t *testing.T) {
+	if _, err := NewTokenBucket(store.NewMemoryStore(), 1, 1, WithPrefix("app:login")); !errors.Is(err, ErrInvalidKey) {
+		t.Errorf("error = %v, want ErrInvalidKey for a prefix with a colon", err)
+	}
+}
+
 func TestWithPrefix(t *testing.T) {
 	s := store.NewMemoryStore()
 	login, _ := NewTokenBucket(s, 1, 0.001, WithPrefix("login"))
@@ -147,6 +168,7 @@ func TestNew(t *testing.T) {
 	}{
 		{Config{Policy: FixedWindowPolicy, Limit: 5, Window: time.Second}, &FixedWindow{}},
 		{Config{Policy: SlidingWindowPolicy, Limit: 5, Window: time.Second}, &SlidingWindow{}},
+		{Config{Policy: SlidingWindowCounterPolicy, Limit: 5, Window: time.Second}, &SlidingWindowCounter{}},
 		{Config{Policy: TokenBucketPolicy, Capacity: 10, Rate: 1}, &TokenBucket{}},
 		{Config{Policy: LeakyBucketPolicy, Capacity: 10, Rate: 1}, &LeakyBucket{}},
 		{Config{Policy: GCRAPolicy, Capacity: 10, Rate: 1}, &GCRA{}},
@@ -166,6 +188,19 @@ func TestNew(t *testing.T) {
 	if _, err := New(s, Config{Policy: "Unknown"}); err == nil {
 		t.Error("New with an unknown policy: expected an error")
 	}
+	// Fields that the policy does not use are an error, because they are often a mistake
+	unused := []Config{
+		{Policy: TokenBucketPolicy, Capacity: 10, Rate: 1, Limit: 5},
+		{Policy: FixedWindowPolicy, Limit: 5, Window: time.Second, Rate: 1},
+		{Policy: ConcurrencyPolicy, Limit: 5, Window: time.Second},
+		{Policy: ConcurrencyPolicy, Limit: 5, Capacity: 2},
+	}
+	for _, c := range unused {
+		if _, err := New(s, c); err == nil {
+			t.Errorf("New(%+v): expected an error for a field that the policy does not use", c)
+		}
+	}
+
 	// On an error, New must return a nil interface, not an interface with a nil pointer
 	if limiter, err := New(s, Config{Policy: TokenBucketPolicy}); err == nil || limiter != nil {
 		t.Errorf("New with invalid settings = %v, %v; want nil and an error", limiter, err)
@@ -178,6 +213,8 @@ func typeName(l Limiter) string {
 		return "FixedWindow"
 	case *SlidingWindow:
 		return "SlidingWindow"
+	case *SlidingWindowCounter:
+		return "SlidingWindowCounter"
 	case *TokenBucket:
 		return "TokenBucket"
 	case *LeakyBucket:
