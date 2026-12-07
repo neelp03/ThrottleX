@@ -1,104 +1,95 @@
-# ThrottleX: Rate Limiting for Go
+# ThrottleX
+
+**Rate limiting for Go. The limits stay correct in one process, and in many processes that share Redis.**
 
 [![CI](https://github.com/neelp03/throttlex/actions/workflows/ci.yml/badge.svg)](https://github.com/neelp03/throttlex/actions/workflows/ci.yml)
 [![Coverage Status](https://codecov.io/gh/neelp03/throttlex/branch/main/graph/badge.svg)](https://codecov.io/gh/neelp03/throttlex)
-[![Go Report Card](https://goreportcard.com/badge/github.com/neelp03/throttlex?v=1)](https://goreportcard.com/report/github.com/neelp03/throttlex)
 [![Go Reference](https://pkg.go.dev/badge/github.com/neelp03/throttlex/v2.svg)](https://pkg.go.dev/github.com/neelp03/throttlex/v2)
+[![Release](https://img.shields.io/github/v/release/neelp03/throttlex)](https://github.com/neelp03/throttlex/releases)
+[![Go Version](https://img.shields.io/github/go-mod/go-version/neelp03/throttlex)](go.mod)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
----
+## Why ThrottleX
 
-## Overview
-
-ThrottleX is a rate-limiting library for Go. A rate limiter controls how many requests a client can make. Use it to protect your API from abuse and overload.
-
-ThrottleX has five rate-limiting algorithms and one concurrency limiter. It also has middleware for HTTP and gRPC servers. It keeps its data in memory for one process. It can also keep its data in Redis. Then many processes share the same limits.
-
----
-
-## Features
-
-- **Six limiters**:
-  - Fixed window
-  - Sliding window
-  - Token bucket
-  - Leaky bucket
-  - GCRA (generic cell rate algorithm)
-  - Concurrency limiter
-- **Two stores**:
-  - The memory store, for one process.
-  - The Redis store, for many processes. Each operation is one atomic Lua script. Two processes cannot both use the last unit of a limit. Redis Cluster and Redis Sentinel are supported.
-- **HTTP middleware**: Works with `net/http`, chi, gin, echo and fiber. It sets the `RateLimit` and `Retry-After` headers.
-- **gRPC interceptors**: For unary calls and streams.
-- **Production features**: Fail open when Redis is not available, a local cache of rejections to decrease the load on Redis, and OpenTelemetry metrics.
-- **Full results**: Each request gives the limit, the remaining units, the time until a retry can succeed, and the time until the limit resets. Use these values for the `RateLimit` and `Retry-After` HTTP headers.
-- **Waits**: `Wait` blocks until the limiter permits a request, or until the context ends.
-- **Weighted requests**: `AllowN` records a request that uses more than one unit.
-- **Flexible keys**: A key can be a user ID, an API key, an email address, or an IPv4 or IPv6 address.
-- **No background goroutines**: The limiters and the memory store do not start goroutines.
-
----
-
-## Installation
-
-Run this command in your Go module:
-
-```bash
-go get github.com/neelp03/throttlex/v2/ratelimiter@latest
-```
-
-If you use the packages `httplimit`, `grpclimit` or `otelmetrics`, add their imports to your code. Then run `go mod tidy`.
-
-ThrottleX needs Go 1.26 or later.
-
-> **NOTE:** If you use ThrottleX v1, read [Migrate to v2](docs/migrating-to-v2.md).
+- **Correct across processes.** Each Redis operation is one atomic Lua script. Two processes cannot both use the last unit of a limit. Fuzz tests check that no limiter goes above its limit.
+- **Ready for production.** It has HTTP middleware, gRPC interceptors, `RateLimit` and `Retry-After` headers, fail open, OpenTelemetry metrics, and Redis Cluster and Sentinel.
+- **Cheap when clients send too many requests.** The deny cache rejects repeated requests from local memory, in 0.17 µs, without a call to Redis.
 
 ---
 
 ## Quick Start
 
-This example permits bursts of 10 requests for each client. After a burst, it permits 5 requests each second.
+Install ThrottleX. It needs Go 1.26 or later.
+
+```bash
+go get github.com/neelp03/throttlex/v2/ratelimiter@latest
+```
+
+This HTTP server permits 100 requests for each client IP address in each minute. It does not need Redis.
 
 ```go
 package main
 
 import (
-    "context"
-    "fmt"
     "log"
+    "net/http"
+    "time"
 
+    "github.com/neelp03/throttlex/v2/httplimit"
     "github.com/neelp03/throttlex/v2/ratelimiter"
     "github.com/neelp03/throttlex/v2/store"
-    "github.com/redis/go-redis/v9"
 )
 
 func main() {
-    redisClient := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
-    redisStore := store.NewRedisStore(redisClient)
-
-    // Capacity: 10 tokens. Rate: 5 tokens each second.
-    limiter, err := ratelimiter.NewTokenBucket(redisStore, 10, 5)
+    limiter, err := ratelimiter.NewSlidingWindow(store.NewMemoryStore(), 100, time.Minute)
     if err != nil {
-        log.Fatalf("Cannot make the rate limiter: %v", err)
+        log.Fatal(err)
     }
 
-    result, err := limiter.Allow(context.Background(), "client-id")
-    if err != nil {
-        log.Fatalf("Rate limiter error: %v", err)
-    }
-    if result.Allowed {
-        fmt.Printf("Request permitted. %d of %d remain.\n", result.Remaining, result.Limit)
-    } else {
-        fmt.Printf("Request rejected. Try again in %v.\n", result.RetryAfter)
-    }
+    hello := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        _, _ = w.Write([]byte("Hello, World!\n"))
+    })
+    log.Fatal(http.ListenAndServe(":8080", httplimit.New(limiter).Handler(hello)))
 }
 ```
 
-For one process, use `store.NewMemoryStore()` instead of the Redis store.
+Run `go mod tidy`, then run the server. Each response has the headers `RateLimit-Limit`, `RateLimit-Remaining` and `RateLimit-Reset`. After 100 requests, the server sends `429 Too Many Requests` with a `Retry-After` header.
 
-> **NOTE:** The limiters get the time from the clock of the local computer. If many computers use the same Redis server, keep their clocks synchronized. For example, use NTP.
+### Share the Limits with Redis
+
+To share the limits between many processes, change only the store:
+
+```go
+redisStore := store.NewRedisStore(redis.NewClient(&redis.Options{Addr: "localhost:6379"}))
+limiter, err := ratelimiter.NewSlidingWindow(redisStore, 100, time.Minute)
+```
+
+> **NOTE:** If many computers use the same Redis server, keep their clocks synchronized. For example, use NTP.
+
+### Use a Limiter Directly
+
+```go
+result, err := limiter.Allow(ctx, "user-42")
+if err != nil {
+    log.Printf("Rate limiter error: %v", err)
+}
+if !result.Allowed {
+    log.Printf("Rejected. %d of %d remain. Try again in %v.", result.Remaining, result.Limit, result.RetryAfter)
+}
+```
 
 ---
+
+## Features
+
+| Area | Features |
+|---|---|
+| Limiters | Fixed window, sliding window, token bucket, leaky bucket, GCRA, concurrency |
+| Stores | Memory (sharded, no goroutines), Redis (atomic Lua scripts, Cluster, Sentinel), deny cache |
+| Requests | `Allow`, `AllowN` for weighted requests, `Wait` to block until a request is permitted |
+| Results | `Allowed`, `Limit`, `Remaining`, `RetryAfter`, `ResetAfter` |
+| Middleware | `net/http`, chi, gin, echo, fiber, gRPC unary and stream |
+| Operations | Fail open, observers, OpenTelemetry metrics, Prometheus through OpenTelemetry |
 
 ## Select a Limiter
 
@@ -115,6 +106,37 @@ For more information, read [Rate-Limiting Algorithms](docs/algorithms.md).
 
 ---
 
+## How It Works
+
+```mermaid
+flowchart LR
+    Request[HTTP or gRPC request] --> Middleware[httplimit or grpclimit]
+    Middleware -->|"AllowN(ctx, key, n)"| Limiter
+    Limiter -->|One atomic operation| Cache[Deny cache, optional]
+    Cache --> Memory[(Memory store)]
+    Cache --> Redis[(Redis store)]
+    Limiter -.->|Event| Observer[Observer or OpenTelemetry]
+```
+
+The limiter validates the key and calls one store operation. The store reads the data, calculates the decision and writes the data in one atomic step. For more information, read [Architecture](docs/architecture.md).
+
+---
+
+## Compare with Other Libraries
+
+| | ThrottleX | [x/time/rate](https://pkg.go.dev/golang.org/x/time/rate) | [redis_rate](https://github.com/go-redis/redis_rate) | [ulule/limiter](https://github.com/ulule/limiter) | [sethvargo/go-limiter](https://github.com/sethvargo/go-limiter) |
+|---|---|---|---|---|---|
+| Limits for each key | Yes | No | Yes | Yes | Yes |
+| Memory store | Yes | Yes | No | Yes | Yes |
+| Redis store | Yes | No | Yes | Yes | No |
+| Algorithms | 5 and concurrency | Token bucket | GCRA | Fixed window | Token bucket |
+| HTTP middleware | Yes | No | No | Yes | Yes |
+| gRPC interceptors | Yes | No | No | No | No |
+| Wait for a request | Yes | Yes | No | No | No |
+| Metrics | OpenTelemetry | No | No | No | No |
+
+The comparison uses the versions in [Benchmarks](docs/benchmarks.md). If a value is not correct, open an issue.
+
 ## Performance
 
 | Case | ThrottleX | Other libraries |
@@ -123,25 +145,23 @@ For more information, read [Rate-Limiting Algorithms](docs/algorithms.md).
 | Redis, rejected request, with the deny cache | **0.17 µs** | 142 µs (`redis_rate`) |
 | Memory, many keys and goroutines | 39 ns | 12–44 ns (`sethvargo/go-limiter`, `x/time/rate`, `ulule/limiter`) |
 
-With Redis, ThrottleX has the same speed as other libraries. With the deny cache, a client that sends too many requests does not increase the load on Redis. For the full results and the test environment, read [Benchmarks](docs/benchmarks.md).
+With Redis, all libraries have almost the same speed, because the call to Redis takes most of the time. In memory, ThrottleX is slower than the fastest libraries, because it validates each key and calculates a full result. For the full results and the test environment, read [Benchmarks](docs/benchmarks.md).
 
 ---
 
 ## Documentation
 
-- [Getting Started](docs/getting-started.md): Install ThrottleX and make your first limiter.
-- [Rate-Limiting Algorithms](docs/algorithms.md): Learn how each limiter works and when to use it.
-- [Middleware](docs/middleware.md): Add rate limits to HTTP servers, web frameworks and gRPC servers.
-- [Operations](docs/operations.md): Fail open, decrease the load on Redis, and monitor the limiters.
-- [Examples](docs/examples.md): Read full programs. The [`examples`](examples) directory contains the same programs, ready to run.
-- [Benchmarks](docs/benchmarks.md): Compare ThrottleX with other libraries.
-- [Migrate to v2](docs/migrating-to-v2.md): Change your code from ThrottleX v1 to v2.
-- [Architecture](docs/architecture.md): Learn how the stores keep the limits correct.
-- [API Reference](https://pkg.go.dev/github.com/neelp03/throttlex/v2): Read the documentation for each type and function.
-
----
-
-## Changelog
+| Guide | Contents |
+|---|---|
+| [Getting Started](docs/getting-started.md) | Install ThrottleX and make your first limiter. |
+| [Rate-Limiting Algorithms](docs/algorithms.md) | How each limiter works and when to use it. |
+| [Middleware](docs/middleware.md) | HTTP servers, web frameworks and gRPC servers. |
+| [Operations](docs/operations.md) | Fail open, decrease the load on Redis, and monitor the limiters. |
+| [Examples](docs/examples.md) | Full programs. The [`examples`](examples) directory has the same programs, ready to run. |
+| [Benchmarks](docs/benchmarks.md) | A comparison with other libraries. |
+| [Architecture](docs/architecture.md) | How the stores keep the limits correct. |
+| [Migrate to v2](docs/migrating-to-v2.md) | Change your code from ThrottleX v1 to v2. |
+| [API Reference](https://pkg.go.dev/github.com/neelp03/throttlex/v2) | The documentation of each type and function. |
 
 The [changelog](CHANGELOG.md) shows the changes in each release.
 
@@ -149,16 +169,8 @@ The [changelog](CHANGELOG.md) shows the changes in each release.
 
 ## Contributing
 
-We welcome contributions. Read the [contributing guide](CONTRIBUTING.md) before you start.
-
----
+We welcome contributions. Read the [contributing guide](CONTRIBUTING.md) before you start. For questions and bug reports, open an [issue](https://github.com/neelp03/throttlex/issues). To report a security problem, read [SECURITY.md](SECURITY.md).
 
 ## License
 
 ThrottleX has the Apache 2.0 License. For the full text, read the [LICENSE](LICENSE) file.
-
----
-
-## Contact
-
-For questions and bug reports, open an issue on [GitHub](https://github.com/neelp03/throttlex/issues).
