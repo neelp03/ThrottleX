@@ -13,8 +13,10 @@ This guide shows how to install ThrottleX and how to make your first rate limite
 2. Run this command:
 
    ```bash
-   go get github.com/neelp03/throttlex/v2
+   go get github.com/neelp03/throttlex/v2/ratelimiter@latest
    ```
+
+3. If you use the packages `httplimit`, `grpclimit` or `otelmetrics`, add their imports to your code. Then run `go mod tidy`.
 
 ## Select a Store
 

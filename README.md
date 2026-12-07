@@ -44,8 +44,10 @@ ThrottleX has five rate-limiting algorithms and one concurrency limiter. It also
 Run this command in your Go module:
 
 ```bash
-go get github.com/neelp03/throttlex/v2
+go get github.com/neelp03/throttlex/v2/ratelimiter@latest
 ```
+
+If you use the packages `httplimit`, `grpclimit` or `otelmetrics`, add their imports to your code. Then run `go mod tidy`.
 
 ThrottleX needs Go 1.26 or later.
 
