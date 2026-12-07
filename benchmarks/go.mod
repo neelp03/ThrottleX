@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/go-redis/redis_rate/v10 v10.0.1
-	github.com/neelp03/throttlex/v2 v2.0.0
+	github.com/neelp03/throttlex/v2 v2.1.1
 	github.com/redis/go-redis/v9 v9.24.1
 	github.com/sethvargo/go-limiter v1.2.0
 	github.com/ulule/limiter/v3 v3.11.2

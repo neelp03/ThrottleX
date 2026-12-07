@@ -3,7 +3,7 @@ module github.com/neelp03/throttlex/otelmetrics/v2
 go 1.26.0
 
 require (
-	github.com/neelp03/throttlex/v2 v2.1.0
+	github.com/neelp03/throttlex/v2 v2.1.1
 	go.opentelemetry.io/otel v1.48.0
 	go.opentelemetry.io/otel/metric v1.48.0
 	go.opentelemetry.io/otel/sdk/metric v1.48.0
