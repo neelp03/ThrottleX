@@ -1,6 +1,6 @@
 # Rate-Limiting Algorithms
 
-ThrottleX has four rate-limiting algorithms and one concurrency limiter. This page tells how each one works and when to use it.
+ThrottleX has five rate-limiting algorithms and one concurrency limiter. This page tells how each one works and when to use it.
 
 ## Summary
 
@@ -10,9 +10,10 @@ ThrottleX has four rate-limiting algorithms and one concurrency limiter. This pa
 | [Sliding window](#sliding-window) | Count requests in any period of the window length. | No. | One entry for each request in the window |
 | [Token bucket](#token-bucket) | Permit short bursts and control the average rate. | Up to the capacity. | Two numbers |
 | [Leaky bucket](#leaky-bucket) | Keep requests at a steady rate. | Up to the capacity. | Two numbers |
+| [GCRA](#gcra) | Do the same as a token bucket, with less data. | Up to the capacity. | One number |
 | [Concurrency](#concurrency-limiter) | Limit the requests in progress at the same time. | Not applicable. | One counter |
 
-If you are not sure, use the token bucket.
+If you are not sure, use the token bucket or GCRA.
 
 ---
 
@@ -118,6 +119,33 @@ limiter, err := ratelimiter.NewLeakyBucket(memoryStore, 5, 2)
 ```
 
 The leak rate can be less than one. For example, `0.5` is one request every two seconds.
+
+---
+
+## GCRA
+
+### How It Works
+
+GCRA is the generic cell rate algorithm. It has the same behavior as a token bucket with the same capacity and rate.
+
+The limiter keeps one time for each key, the theoretical arrival time (TAT). Each unit of a request moves the TAT forward by one interval. The interval is one second divided by the rate. The limiter permits a request if the new TAT is not more than the capacity multiplied by the interval after the current time.
+
+### Advantages
+
+- It has the same decisions as a token bucket.
+- It keeps only one number for each key. In Redis, this is one string, not a hash.
+- It uses only integer calculations in Redis.
+
+### Disadvantages
+
+- The algorithm is less easy to understand than a token bucket.
+
+### Example
+
+```go
+// Capacity: 5 requests. Rate: 1 request each second.
+limiter, err := ratelimiter.NewGCRA(memoryStore, 5, 1)
+```
 
 ---
 

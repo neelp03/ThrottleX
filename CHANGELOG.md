@@ -13,7 +13,14 @@ This is a major version. The module path is now `github.com/neelp03/throttlex/v2
 - **`WithPrefix`**: Keeps the data of two limiters of the same type separate in one store.
 - **Redis Cluster and Sentinel**: `store.NewRedisStore` accepts a `redis.UniversalClient`.
 - **Errors**: `ErrInvalidKey`, `ErrInvalidN` and `ErrWaitExceedsDeadline`. Use `errors.Is` to identify them.
-- **Documentation**: The `docs` directory contains a getting started guide, the algorithms, examples, the architecture and a migration guide. All documentation uses ASD-STE100 Simplified Technical English.
+- **GCRA limiter**: `NewGCRA` has the same behavior as a token bucket, but keeps only one number for each key.
+- **HTTP middleware**: The package `httplimit` applies a limiter to HTTP requests and sets the `RateLimit` and `Retry-After` headers. It works with `net/http`, chi, gin, echo and fiber.
+- **gRPC interceptors**: The package `grpclimit` applies a limiter to unary calls and streams.
+- **`WithFailOpen`**: Permits requests when the store has a problem.
+- **`WithObserver`**: Calls a function after each request, for logs and metrics.
+- **OpenTelemetry metrics**: The package `otelmetrics` records the requests and the store time of each limiter.
+- **Deny cache**: `store.DenyCache` keeps rejections in local memory to decrease the load on Redis.
+- **Documentation**: The `docs` directory contains a getting started guide, the algorithms, middleware, operations, examples, the architecture and a migration guide. All documentation uses ASD-STE100 Simplified Technical English.
 
 ### Changed
 - **Go version**: ThrottleX now needs Go 1.26 or later.

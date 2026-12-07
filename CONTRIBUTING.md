@@ -84,7 +84,10 @@ Miniredis does not run the Lua scripts exactly as Redis does. Before you change 
 | Package | What it tests |
 |---|---|
 | `ratelimiter` | Each limiter. These tests use a fake clock, so they do not wait. |
-| `store` | Each store. The same tests run on the memory store and the Redis store. |
+| `store` | Each store. The same tests run on the memory store, the Redis store and the deny cache. |
+| `httplimit` | The HTTP middleware, with `httptest`. |
+| `grpclimit` | The gRPC interceptors, with an in-process gRPC server. |
+| `otelmetrics` | The metrics, with the OpenTelemetry SDK. |
 | `tests` | All parts together, with real time. |
 
 ---

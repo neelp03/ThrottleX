@@ -4,10 +4,13 @@ This page tells how ThrottleX works. Read it if you want to write a new store or
 
 ## Components
 
-ThrottleX has two packages:
+ThrottleX has these packages:
 
 - **`ratelimiter`** contains the limiters. A limiter does a check on the key and on `n`. Then it gets the time and calls one store operation.
 - **`store`** contains the stores. A store keeps the data and does the calculation of each algorithm. It also calculates the values of the result.
+- **`httplimit`** contains the HTTP middleware. It uses a limiter for each request.
+- **`grpclimit`** contains the gRPC interceptors. They use a limiter for each call.
+- **`otelmetrics`** contains an observer that records OpenTelemetry metrics.
 
 ```mermaid
 flowchart LR
@@ -54,6 +57,7 @@ The `Store` interface has one method for each algorithm:
 | `SlidingWindow` | Sliding window |
 | `TokenBucket` | Token bucket |
 | `LeakyBucket` | Leaky bucket |
+| `GCRA` | GCRA |
 
 ## Keys in the Store
 
@@ -65,6 +69,7 @@ Each limiter adds a prefix to the key. Thus, different limiter types can use the
 | Sliding window | `<prefix>:sw:<key>` |
 | Token bucket | `<prefix>:tb:<key>` |
 | Leaky bucket | `<prefix>:lb:<key>` |
+| GCRA | `<prefix>:gcra:<key>` |
 | Concurrency | `<prefix>:cc:<key>` |
 
 The default prefix is `throttlex`. To change it, use the option `WithPrefix`.
@@ -79,6 +84,7 @@ Each Redis script uses only one key. Thus, the scripts also work with Redis Clus
 | Sliding window | Sorted set | One member for each request. The score is the time in microseconds. |
 | Token bucket | Hash | `tokens`, `last_update` (microseconds) |
 | Leaky bucket | Hash | `level`, `last_leak` (microseconds) |
+| GCRA | String | The theoretical arrival time (microseconds) |
 | Concurrency | String | The count |
 
 Each sliding window member has a random prefix for each store and a sequence number. Thus, two requests at the same time from two processes are two different members.
@@ -91,9 +97,33 @@ The data of each key expires when it is not necessary:
 - A sliding window expires one window length after the last permitted request.
 - A token bucket expires when it is full again, plus one second.
 - A leaky bucket expires when it is empty again, plus one second.
+- A GCRA key expires at its theoretical arrival time.
 - A concurrency counter expires 24 hours after its last change.
 
 Redis removes expired keys. The memory store removes expired keys during normal operations. One time each minute, it removes all expired keys. It does not start goroutines.
+
+## Deny Cache
+
+`store.DenyCache` is a store in front of another store. It keeps the rejections of the other store in local memory, until `RetryAfter` ends. During this time, it rejects the same request (the same key and the same `n`) without a call to the other store.
+
+This is correct because units cannot come back early. Other processes can only use more units. Thus, if the other store rejects a request, the same request cannot succeed before `RetryAfter`.
+
+```mermaid
+sequenceDiagram
+    participant L as Limiter
+    participant C as Deny cache
+    participant R as Redis store
+
+    L->>C: TokenBucket(key, n)
+    alt A kept rejection for key and n applies
+        C-->>L: Rejected (from memory)
+    else No kept rejection
+        C->>R: TokenBucket(key, n)
+        R-->>C: Result
+        C->>C: Keep the result if it is a rejection
+        C-->>L: Result
+    end
+```
 
 ## Time
 

@@ -12,21 +12,25 @@
 
 ThrottleX is a rate-limiting library for Go. A rate limiter controls how many requests a client can make. Use it to protect your API from abuse and overload.
 
-ThrottleX has four rate-limiting algorithms and one concurrency limiter. It keeps its data in memory for one process. It can also keep its data in Redis. Then many processes share the same limits.
+ThrottleX has five rate-limiting algorithms and one concurrency limiter. It also has middleware for HTTP and gRPC servers. It keeps its data in memory for one process. It can also keep its data in Redis. Then many processes share the same limits.
 
 ---
 
 ## Features
 
-- **Five limiters**:
+- **Six limiters**:
   - Fixed window
   - Sliding window
   - Token bucket
   - Leaky bucket
+  - GCRA (generic cell rate algorithm)
   - Concurrency limiter
 - **Two stores**:
   - The memory store, for one process.
   - The Redis store, for many processes. Each operation is one atomic Lua script. Two processes cannot both use the last unit of a limit. Redis Cluster and Redis Sentinel are supported.
+- **HTTP middleware**: Works with `net/http`, chi, gin, echo and fiber. It sets the `RateLimit` and `Retry-After` headers.
+- **gRPC interceptors**: For unary calls and streams.
+- **Production features**: Fail open when Redis is not available, a local cache of rejections to decrease the load on Redis, and OpenTelemetry metrics.
 - **Full results**: Each request gives the limit, the remaining units, the time until a retry can succeed, and the time until the limit resets. Use these values for the `RateLimit` and `Retry-After` HTTP headers.
 - **Waits**: `Wait` blocks until the limiter permits a request, or until the context ends.
 - **Weighted requests**: `AllowN` records a request that uses more than one unit.
@@ -102,6 +106,7 @@ For one process, use `store.NewMemoryStore()` instead of the Redis store.
 | Sliding window | Count requests in any period of the window length. | No. |
 | Token bucket | Permit short bursts and control the average rate. | Up to the capacity. |
 | Leaky bucket | Keep requests at a steady rate. | Up to the capacity. |
+| GCRA | Do the same as a token bucket, with less data in the store. | Up to the capacity. |
 | Concurrency | Limit the number of requests in progress at the same time. | Not applicable. |
 
 For more information, read [Rate-Limiting Algorithms](docs/algorithms.md).
@@ -112,7 +117,9 @@ For more information, read [Rate-Limiting Algorithms](docs/algorithms.md).
 
 - [Getting Started](docs/getting-started.md): Install ThrottleX and make your first limiter.
 - [Rate-Limiting Algorithms](docs/algorithms.md): Learn how each limiter works and when to use it.
-- [Examples](docs/examples.md): Add rate limits to an HTTP server and a gRPC server.
+- [Middleware](docs/middleware.md): Add rate limits to HTTP servers, web frameworks and gRPC servers.
+- [Operations](docs/operations.md): Fail open, decrease the load on Redis, and monitor the limiters.
+- [Examples](docs/examples.md): Read full programs.
 - [Migrate to v2](docs/migrating-to-v2.md): Change your code from ThrottleX v1 to v2.
 - [Architecture](docs/architecture.md): Learn how the stores keep the limits correct.
 - [API Reference](https://pkg.go.dev/github.com/neelp03/throttlex/v2): Read the documentation for each type and function.

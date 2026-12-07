@@ -216,4 +216,5 @@ limiter, err := ratelimiter.New(redisStore, ratelimiter.Config{
 ## Next Steps
 
 - Read [Rate-Limiting Algorithms](algorithms.md) to select the correct limiter.
-- Read [Examples](examples.md) to add rate limits to an HTTP or gRPC server.
+- Read [Middleware](middleware.md) to add rate limits to an HTTP or gRPC server.
+- Read [Operations](operations.md) before you use ThrottleX in production.

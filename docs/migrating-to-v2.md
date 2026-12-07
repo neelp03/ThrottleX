@@ -99,3 +99,6 @@ You can now use these features:
 - `Wait` and `WaitN` block until the limiter permits a request.
 - `WithPrefix` keeps the data of two limiters of the same type separate.
 - `store.NewRedisStore` accepts a `*redis.ClusterClient` and a failover client for Redis Sentinel.
+- `NewGCRA` makes a GCRA limiter.
+- The packages `httplimit` and `grpclimit` replace your own middleware. Read [Middleware](middleware.md).
+- `WithFailOpen`, `WithObserver`, `store.DenyCache` and the package `otelmetrics` help in production. Read [Operations](operations.md).
