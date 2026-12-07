@@ -31,7 +31,23 @@ jobs:
       - name: Run Tests
         env:
           REDIS_ADDR: localhost:6379
-        run: go test -race ./...
+        run: |
+          go test -race ./...
+          for module in grpclimit otelmetrics; do
+            (cd "$module" && go test -race ./...)
+          done
+
+      - name: Check the Versions of the Integration Modules
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          # Each integration module must require the version of this release
+          for module in grpclimit otelmetrics; do
+            if ! grep -q "github.com/neelp03/throttlex/v2 $TAG\$" "$module/go.mod"; then
+              echo "$module/go.mod must require github.com/neelp03/throttlex/v2 $TAG." >&2
+              exit 1
+            fi
+          done
 
       - name: Get the Release Notes from the Changelog
         env:
@@ -58,7 +74,22 @@ jobs:
           case "$TAG" in *-*) prerelease="--prerelease" ;; esac
           gh release create "$TAG" --title "$TAG" --notes-file notes.md --verify-tag $prerelease
 
-      - name: Tell the Go Module Proxy about the Version
+      - name: Tag the Integration Modules
         env:
           TAG: ${{ github.ref_name }}
-        run: curl -sf "https://proxy.golang.org/github.com/neelp03/throttlex/v2/@v/$TAG.info"
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for module in grpclimit otelmetrics; do
+            git tag "$module/$TAG"
+            git push origin "$module/$TAG"
+          done
+
+      - name: Tell the Go Module Proxy about the Versions
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          curl -sf "https://proxy.golang.org/github.com/neelp03/throttlex/v2/@v/$TAG.info"
+          for module in grpclimit otelmetrics; do
+            curl -sf "https://proxy.golang.org/github.com/neelp03/throttlex/$module/v2/@v/$TAG.info"
+          done

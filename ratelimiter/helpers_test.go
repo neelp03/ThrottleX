@@ -59,6 +59,17 @@ func (errorStore) LeakyBucket(context.Context, string, time.Time, int64, float64
 func (errorStore) GCRA(context.Context, string, time.Time, int64, time.Duration, int64) (store.Result, error) {
 	return store.Result{}, errStore
 }
+func (errorStore) FixedWindow(context.Context, string, time.Time, time.Duration, int64, int64) (store.Result, error) {
+	return store.Result{}, errStore
+}
+func (errorStore) SlidingWindowCounter(context.Context, string, time.Time, time.Duration, int64, int64) (store.Result, error) {
+	return store.Result{}, errStore
+}
+func (errorStore) Acquire(context.Context, string, time.Time, string, int64, int64, time.Duration) (store.Result, error) {
+	return store.Result{}, errStore
+}
+func (errorStore) Release(context.Context, string, string, int64) error { return errStore }
+func (errorStore) Delete(context.Context, ...string) error              { return errStore }
 
 var _ store.Store = errorStore{}
 
@@ -114,12 +125,28 @@ func allLimiters(t *testing.T, s store.Store, size int, opts ...Option) map[stri
 	t.Helper()
 	fw, err1 := NewFixedWindow(s, size, time.Minute, opts...)
 	sw, err2 := NewSlidingWindow(s, size, time.Minute, opts...)
-	tb, err3 := NewTokenBucket(s, size, 0.001, opts...)
-	lb, err4 := NewLeakyBucket(s, size, 0.001, opts...)
-	gc, err5 := NewGCRA(s, size, 0.001, opts...)
-	cc, err6 := NewConcurrency(s, size, opts...)
-	if err := errors.Join(err1, err2, err3, err4, err5, err6); err != nil {
+	swc, err3 := NewSlidingWindowCounter(s, size, time.Minute, opts...)
+	tb, err4 := NewTokenBucket(s, size, 0.001, opts...)
+	lb, err5 := NewLeakyBucket(s, size, 0.001, opts...)
+	gc, err6 := NewGCRA(s, size, 0.001, opts...)
+	cc, err7 := NewConcurrency(s, size, opts...)
+	if err := errors.Join(err1, err2, err3, err4, err5, err6, err7); err != nil {
 		t.Fatalf("making limiters failed: %v", err)
 	}
-	return map[string]Limiter{"FixedWindow": fw, "SlidingWindow": sw, "TokenBucket": tb, "LeakyBucket": lb, "GCRA": gc, "Concurrency": cc}
+	return map[string]Limiter{
+		"FixedWindow": fw, "SlidingWindow": sw, "SlidingWindowCounter": swc,
+		"TokenBucket": tb, "LeakyBucket": lb, "GCRA": gc, "Concurrency": cc,
+	}
+}
+
+// refunders returns the limiters of allLimiters that can give back units.
+func refunders(t *testing.T, s store.Store, size int, opts ...Option) map[string]Refunder {
+	t.Helper()
+	out := map[string]Refunder{}
+	for name, l := range allLimiters(t, s, size, opts...) {
+		if r, ok := l.(Refunder); ok {
+			out[name] = r
+		}
+	}
+	return out
 }

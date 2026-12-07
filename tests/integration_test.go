@@ -2,6 +2,7 @@ package tests
 
 import (
 	"context"
+	"net"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -144,9 +145,9 @@ func TestIntegration_Concurrency(t *testing.T) {
 		var wg sync.WaitGroup
 		for range 10 {
 			wg.Go(func() {
-				r, err := limiter.Allow(ctx, key)
+				lease, r, err := limiter.Acquire(ctx, key)
 				if err != nil {
-					t.Errorf("Allow failed: %v", err)
+					t.Errorf("Acquire failed: %v", err)
 					return
 				}
 				if !r.Allowed {
@@ -161,7 +162,7 @@ func TestIntegration_Concurrency(t *testing.T) {
 				}
 				time.Sleep(50 * time.Millisecond)
 				active.Add(-1)
-				if err := limiter.Release(ctx, key); err != nil {
+				if err := lease.Release(ctx); err != nil {
 					t.Errorf("Release failed: %v", err)
 				}
 			})
@@ -268,4 +269,64 @@ func TestIntegration_MultipleLimitersOnOneStore(t *testing.T) {
 			}
 		}
 	})
+}
+
+// silentRedis starts a TCP server that accepts connections but never replies,
+// like a Redis server behind a network partition.
+func silentRedis(t *testing.T) string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen failed: %v", err)
+	}
+	var mu sync.Mutex
+	var conns []net.Conn
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			conns = append(conns, conn)
+			mu.Unlock()
+		}
+	}()
+	t.Cleanup(func() {
+		_ = listener.Close()
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	})
+	return listener.Addr().String()
+}
+
+func TestIntegration_FailOpenWithCircuitBreakerIsFast(t *testing.T) {
+	// Before v2.1.0, with the default go-redis client, each request waited
+	// for Redis. A Redis server that did not reply blocked each request.
+	client := redis.NewClient(&redis.Options{Addr: silentRedis(t)})
+	t.Cleanup(func() { _ = client.Close() })
+	guarded := store.NewCircuitBreaker(store.NewRedisStore(client), store.BreakerConfig{
+		Timeout:  50 * time.Millisecond,
+		Failures: 3,
+		Cooldown: time.Minute,
+	})
+	limiter, err := ratelimiter.NewTokenBucket(guarded, 10, 1, ratelimiter.WithFailOpen())
+	if err != nil {
+		t.Fatalf("NewTokenBucket failed: %v", err)
+	}
+
+	start := time.Now()
+	for i := range 100 {
+		r, err := limiter.Allow(context.Background(), "user1")
+		if err != nil || !r.Allowed || !r.FailedOpen {
+			t.Fatalf("request %d = %+v, %v; want permitted because of fail open", i+1, r, err)
+		}
+	}
+	// 3 requests wait for the timeout. Then the circuit opens, and the other 97 do not wait.
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Errorf("100 requests took %v, want less than 1s", elapsed)
+	}
 }

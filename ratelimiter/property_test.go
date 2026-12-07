@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"math/rand/v2"
+	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -31,6 +33,50 @@ type step struct {
 	advance time.Duration
 	n       int
 	retry   bool
+	refund  bool // If the request is permitted, give it back at once
+}
+
+// propertyClock is a clock for the property tests. It moves with real time,
+// and Advance moves it forward. Redis expires keys in real time. If the clock
+// of the limiter were slower than real time, for example on a slow test
+// computer, Redis could remove a key that the limiter still needs.
+type propertyClock struct {
+	mu     sync.Mutex
+	base   time.Time
+	start  time.Time
+	offset time.Duration
+	last   time.Time
+}
+
+func newPropertyClock() *propertyClock {
+	return &propertyClock{base: time.Unix(1_700_000_000, 0), start: time.Now()}
+}
+
+// Now returns the time, in whole microseconds like the Redis store.
+func (c *propertyClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.last = c.base.Add(time.Since(c.start) + c.offset).Truncate(time.Microsecond)
+	return c.last
+}
+
+// Last returns the time of the last call to Now.
+func (c *propertyClock) Last() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.last
+}
+
+// Advance moves the clock forward by d.
+func (c *propertyClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.offset += d
+}
+
+// isWindow returns true if the policy uses Limit and Window.
+func (sc scenario) isWindow() bool {
+	return sc.policy == FixedWindowPolicy || sc.policy == SlidingWindowPolicy || sc.policy == SlidingWindowCounterPolicy
 }
 
 // allowedRequest is a request that the limiter permitted.
@@ -42,7 +88,7 @@ type allowedRequest struct {
 var (
 	propertyRates   = []float64{0.5, 1, 3, 10, 250}
 	propertyWindows = []time.Duration{100 * time.Millisecond, time.Second, 3 * time.Second}
-	propertyPolicy  = []Policy{FixedWindowPolicy, SlidingWindowPolicy, TokenBucketPolicy, LeakyBucketPolicy, GCRAPolicy}
+	propertyPolicy  = []Policy{FixedWindowPolicy, SlidingWindowPolicy, SlidingWindowCounterPolicy, TokenBucketPolicy, LeakyBucketPolicy, GCRAPolicy}
 )
 
 // decodeScenario makes a scenario from bytes. Each step uses three bytes.
@@ -60,8 +106,9 @@ func decodeScenario(data []byte) (scenario, bool) {
 		sc.steps = append(sc.steps, step{
 			// From 0 to about 2.4 seconds, with small steps near 0
 			advance: time.Duration(data[i]) * time.Duration(data[i+1]) * 37 * time.Microsecond,
-			n:       1 + int(data[i+2]&0x7f)%sc.capacity,
+			n:       1 + int(data[i+2]&0x3f)%sc.capacity,
 			retry:   data[i+2]&0x80 != 0,
+			refund:  data[i+2]&0x40 != 0,
 		})
 	}
 	return sc, true
@@ -70,15 +117,19 @@ func decodeScenario(data []byte) (scenario, bool) {
 // run sends the requests of the scenario to a new limiter on the store and checks the guarantees.
 func (sc scenario) run(t *testing.T, s store.Store) {
 	t.Helper()
-	clock := newFakeClock()
-	clock.now = time.Unix(1_700_000_000, 0) // Microsecond times, the same for all stores
-	limiter, err := New(s, Config{
-		Policy: sc.policy, Limit: sc.capacity, Window: sc.window,
-		Capacity: sc.capacity, Rate: sc.rate,
-	}, withClock(clock), WithPrefix(fmt.Sprintf("prop-%d", rand.Int64())))
+	clock := newPropertyClock()
+	config := Config{Policy: sc.policy, Capacity: sc.capacity, Rate: sc.rate}
+	if sc.isWindow() {
+		config = Config{Policy: sc.policy, Limit: sc.capacity, Window: sc.window}
+	}
+	l, err := New(s, config, func(o *options) { o.now = clock.Now }, WithPrefix(fmt.Sprintf("prop-%d", rand.Int64())))
 	if err != nil {
 		t.Fatalf("New failed: %v", err)
 	}
+	limiter := l.(interface {
+		Refunder
+		Peek(context.Context, string) (Result, error)
+	})
 
 	var allowed []allowedRequest
 	var previous Result
@@ -112,8 +163,23 @@ func (sc scenario) run(t *testing.T, s store.Store) {
 			t.Fatalf("a request after RetryAfter %v was rejected, at %s", previous.RetryAfter, describe())
 		}
 
-		if r.Allowed {
-			allowed = append(allowed, allowedRequest{at: clock.Now(), n: n})
+		// Peek at the same time sees the same state
+		at := clock.Last() // The time that AllowN used
+		// Peek is a little later. Without requests, the remaining units cannot decrease.
+		if p, err := limiter.Peek(context.Background(), "key"); err != nil || p.Remaining < r.Remaining {
+			t.Fatalf("Peek = %+v, %v; want %d remaining, at %s", p, err, r.Remaining, describe())
+		}
+
+		refunded := false
+		if r.Allowed && st.refund && !retrying {
+			// Give back the request at once, as All does when a later limiter rejects it
+			if err := limiter.Refund(context.Background(), "key", n); err != nil {
+				t.Fatalf("Refund failed at %s", describe())
+			}
+			refunded = true
+		}
+		if r.Allowed && !refunded {
+			allowed = append(allowed, allowedRequest{at: at, n: n})
 		}
 		previous, previousN = r, n
 	}
@@ -125,10 +191,11 @@ func (sc scenario) run(t *testing.T, s store.Store) {
 func (sc scenario) checkLimit(t *testing.T, allowed []allowedRequest) {
 	t.Helper()
 	switch sc.policy {
-	case FixedWindowPolicy:
+	case FixedWindowPolicy, SlidingWindowCounterPolicy:
+		// A sliding window counter is an estimate, but it never goes above the limit in a fixed window
 		perWindow := map[int64]int{}
 		for _, a := range allowed {
-			w := a.at.UnixNano() / sc.window.Nanoseconds()
+			w := a.at.UnixMicro() / sc.window.Microseconds()
 			if perWindow[w] += a.n; perWindow[w] > sc.capacity {
 				t.Fatalf("%+v: window %d has %d units", sc, w, perWindow[w])
 			}
@@ -175,14 +242,18 @@ func FuzzLimiters(f *testing.F) {
 }
 
 func TestLimiterProperties(t *testing.T) {
-	mr := miniredis.RunT(t)
-	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	// Use the Redis server at REDIS_ADDR, so that CI tests the scripts on a real Redis
+	addr := os.Getenv("REDIS_ADDR")
+	if addr == "" {
+		addr = miniredis.RunT(t).Addr()
+	}
+	client := redis.NewClient(&redis.Options{Addr: addr})
 	t.Cleanup(func() { _ = client.Close() })
 
 	stores := map[string]store.Store{
 		"Memory":    store.NewMemoryStore(),
-		"Redis":     store.NewRedisStore(client),
-		"DenyCache": store.NewDenyCache(store.NewRedisStore(client)),
+		"Redis":     store.NewRedisStore(client, store.WithLocalTime()),
+		"DenyCache": store.NewDenyCache(store.NewRedisStore(client, store.WithLocalTime())),
 	}
 	for name, s := range stores {
 		t.Run(name, func(t *testing.T) {

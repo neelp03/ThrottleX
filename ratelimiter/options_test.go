@@ -16,7 +16,7 @@ func TestWithFailOpen(t *testing.T) {
 		if err != nil {
 			t.Errorf("%s: error = %v, want nil", name, err)
 		}
-		if want := (Result{Allowed: true, Limit: 5, Remaining: 3}); r != want {
+		if want := (Result{Allowed: true, FailedOpen: true, Limit: 5, Remaining: 3}); r != want {
 			t.Errorf("%s: result = %+v, want %+v", name, r, want)
 		}
 	}
@@ -72,7 +72,7 @@ func TestWithObserver(t *testing.T) {
 		{Policy: TokenBucketPolicy, Prefix: "api", Key: "user1", N: 1, Result: Result{Allowed: true, Limit: 1, ResetAfter: 1000 * time.Second}},
 		{Policy: TokenBucketPolicy, Prefix: "api", Key: "user1", N: 1, Result: Result{Limit: 1, RetryAfter: 1000 * time.Second, ResetAfter: 1000 * time.Second}},
 		{Policy: TokenBucketPolicy, Prefix: "throttlex", Key: "user1", N: 1, Err: errStore},
-		{Policy: TokenBucketPolicy, Prefix: "throttlex", Key: "user1", N: 1, Err: errStore, FailedOpen: true, Result: Result{Allowed: true, Limit: 1}},
+		{Policy: TokenBucketPolicy, Prefix: "throttlex", Key: "user1", N: 1, Err: errStore, FailedOpen: true, Result: Result{Allowed: true, FailedOpen: true, Limit: 1}},
 	}
 	if len(events) != len(want) {
 		t.Fatalf("got %d events, want %d: %+v", len(events), len(want), events)

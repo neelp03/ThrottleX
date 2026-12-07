@@ -19,11 +19,16 @@ func testStores(t *testing.T, fn func(t *testing.T, newStore storeFactory)) {
 		fn(t, func() Store { return s })
 	})
 	t.Run("Redis", func(t *testing.T) {
-		fn(t, func() Store { return NewRedisStore(newTestRedisClient(t)) })
+		// The tests give explicit times, so the store must use them
+		fn(t, func() Store { return NewRedisStore(newTestRedisClient(t), WithLocalTime()) })
 	})
 	t.Run("DenyCache", func(t *testing.T) {
 		// Each handle has its own cache, like each process has its own memory
-		fn(t, func() Store { return NewDenyCache(NewRedisStore(newTestRedisClient(t))) })
+		fn(t, func() Store { return NewDenyCache(NewRedisStore(newTestRedisClient(t), WithLocalTime())) })
+	})
+	t.Run("CircuitBreaker", func(t *testing.T) {
+		s := NewCircuitBreaker(NewMemoryStore(), BreakerConfig{})
+		fn(t, func() Store { return s })
 	})
 }
 
@@ -283,6 +288,21 @@ func TestStore_ContextCanceled(t *testing.T) {
 		if _, err := s.GCRA(ctx, key, now, 1, time.Second, 1); err == nil {
 			t.Error("GCRA: expected an error from a canceled context")
 		}
+		if _, err := s.FixedWindow(ctx, key, now, time.Second, 1, 1); err == nil {
+			t.Error("FixedWindow: expected an error from a canceled context")
+		}
+		if _, err := s.SlidingWindowCounter(ctx, key, now, time.Second, 1, 1); err == nil {
+			t.Error("SlidingWindowCounter: expected an error from a canceled context")
+		}
+		if _, err := s.Acquire(ctx, key, now, "lease", 1, 1, time.Second); err == nil {
+			t.Error("Acquire: expected an error from a canceled context")
+		}
+		if err := s.Release(ctx, key, "lease", 1); err == nil {
+			t.Error("Release: expected an error from a canceled context")
+		}
+		if err := s.Delete(ctx, key); err == nil {
+			t.Error("Delete: expected an error from a canceled context")
+		}
 	})
 }
 
@@ -312,6 +332,18 @@ func TestStore_Atomicity(t *testing.T) {
 		},
 		"GCRA": func(s Store, key string, now time.Time) (bool, error) {
 			r, err := s.GCRA(context.Background(), key, now, 1, time.Hour, capacity)
+			return r.Allowed, err
+		},
+		"FixedWindow": func(s Store, key string, now time.Time) (bool, error) {
+			r, err := s.FixedWindow(context.Background(), key, now, time.Hour, 1, capacity)
+			return r.Allowed, err
+		},
+		"SlidingWindowCounter": func(s Store, key string, now time.Time) (bool, error) {
+			r, err := s.SlidingWindowCounter(context.Background(), key, now, time.Hour, 1, capacity)
+			return r.Allowed, err
+		},
+		"Acquire": func(s Store, key string, now time.Time) (bool, error) {
+			r, err := s.Acquire(context.Background(), key, now, randomID(), 1, capacity, time.Hour)
 			return r.Allowed, err
 		},
 	}

@@ -15,7 +15,7 @@ This guide tells how to change your code from ThrottleX v1 to ThrottleX v2.
 | Token bucket | `NewTokenBucketLimiter(store, capacity float64, rate)` | `NewTokenBucket(store, capacity int, rate)` |
 | Leaky bucket | `NewLeakyBucketLimiter` | `NewLeakyBucket` |
 | Concurrency | `NewConcurrencyLimiter(store, max int64)` | `NewConcurrency(store, limit int)` |
-| Release a slot | `Release(key)` | `Release(ctx, key)` |
+| Release a slot | `Release(key)` | `lease, result, err := limiter.Acquire(ctx, key)`, then `lease.Release(ctx)` |
 | Interface | `RateLimiter` | `Limiter` |
 | Factory | `NewRateLimiter(LimiterConfig)` | `New(store, Config)` |
 | Stop goroutines | `StopCleanup()` | Removed. The limiters do not start goroutines. |
@@ -35,6 +35,8 @@ This guide tells how to change your code from ThrottleX v1 to ThrottleX v2.
    | `github.com/neelp03/throttlex/ratelimiter` | `github.com/neelp03/throttlex/v2/ratelimiter` |
    | `github.com/neelp03/throttlex/store` | `github.com/neelp03/throttlex/v2/store` |
    | `github.com/go-redis/redis/v8` | `github.com/redis/go-redis/v9` |
+
+   The gRPC interceptors and the OpenTelemetry metrics are new in v2. Their import paths are `github.com/neelp03/throttlex/grpclimit/v2` and `github.com/neelp03/throttlex/otelmetrics/v2`.
 
 3. Change the names of the constructors. Use the table in [Summary of Changes](#summary-of-changes).
 
@@ -59,7 +61,20 @@ This guide tells how to change your code from ThrottleX v1 to ThrottleX v2.
    }
    ```
 
-5. Give a context to each call to `Release`.
+5. Change each concurrency limit to leases. Use `Acquire` instead of `Allow`, and release the lease instead of the key:
+
+   ```go
+   limiter, err := ratelimiter.NewConcurrency(redisStore, 5)
+   if err != nil {
+       log.Fatal(err)
+   }
+
+   lease, result, err := limiter.Acquire(ctx, "user1")
+   if err != nil || !result.Allowed {
+       return
+   }
+   defer func() { _ = lease.Release(ctx) }()
+   ```
 
 6. Remove all calls to `StopCleanup`.
 
@@ -104,3 +119,29 @@ You can now use these features:
 - `NewGCRA` makes a GCRA limiter.
 - The packages `httplimit` and `grpclimit` replace your own middleware. Read [Middleware](middleware.md).
 - `WithFailOpen`, `WithObserver`, `store.DenyCache` and the package `otelmetrics` help in production. Read [Operations](operations.md).
+
+## Upgrade from v2.0.0 to v2.1.0
+
+v2.1.0 fixes problems that a design review found in v2.0.0. v2.0.0 is retracted. Some changes are not compatible with v2.0.0:
+
+| Change | What to do |
+|---|---|
+| `grpclimit` and `otelmetrics` are separate modules. | Change the imports to `github.com/neelp03/throttlex/grpclimit/v2` and `github.com/neelp03/throttlex/otelmetrics/v2`. |
+| The store keys contain a hash of the settings of the limiter. | Nothing. After the upgrade, all limits start again from zero. |
+| A prefix cannot contain a colon. | Use a prefix without a colon, for example `app-login`. |
+| `New` rejects fields that the policy does not use. | Remove these fields from your configuration. |
+| The `store.Store` interface has new methods. | If you wrote your own store, embed `store.Unimplemented` and implement the new methods. Read [Write a New Store](architecture.md#write-a-new-store). |
+| `httplimit.KeyByIP` and `grpclimit.KeyByPeerIP` use the /64 network of an IPv6 address. | Nothing. Clients with IPv6 now share one limit for each /64 network. |
+| The Redis store uses the clock of the Redis server. | Nothing. In tests with a fake clock, use `store.WithLocalTime`. |
+
+These features are deprecated:
+
+| Deprecated | Use instead |
+|---|---|
+| `Concurrency.Release(ctx, key)` and `ReleaseN` | `Concurrency.Acquire` and `Lease.Release` |
+| `store.Store.Counter` | Nothing. The limiters do not use it. |
+
+Then add the new production features. Read [Operations](operations.md):
+
+- Configure the Redis client with short timeouts, and use `store.NewCircuitBreaker`.
+- Use `httplimit.KeyByForwardedFor` behind proxies.

@@ -4,6 +4,51 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [v2.1.0] - 2026-12-07
+This release fixes the problems that a design review found in v2.0.0. v2.0.0 is retracted. Some changes are not compatible with v2.0.0. Read [Upgrade from v2.0.0 to v2.1.0](docs/migrating-to-v2.md#upgrade-from-v200-to-v210).
+
+### Changed (not compatible)
+- **Separate modules for gRPC and OpenTelemetry**: The packages `grpclimit` and `otelmetrics` are now separate modules. The main module depends only on the Redis client. Change your imports:
+
+  | Old import (v2.0.0) | New import |
+  |---|---|
+  | `github.com/neelp03/throttlex/v2/grpclimit` | `github.com/neelp03/throttlex/grpclimit/v2` |
+  | `github.com/neelp03/throttlex/v2/otelmetrics` | `github.com/neelp03/throttlex/otelmetrics/v2` |
+
+- **Store keys**: Each key contains a hash of the settings of the limiter. Limiters with different settings never share data. After the upgrade, all limits start again from zero.
+- **Prefixes**: A prefix cannot contain a colon.
+- **`New`**: It returns an error if the configuration sets a field that the policy does not use.
+- **`store.Store` interface**: It has the new methods `FixedWindow`, `SlidingWindowCounter`, `Acquire`, `Release` and `Delete`. The algorithm methods accept `n` of zero (read) and less than zero (give back). If you wrote your own store, embed `store.Unimplemented`.
+- **IPv6 keys**: `httplimit.KeyByIP` and `grpclimit.KeyByPeerIP` use the /64 network of an IPv6 address.
+
+### Added
+- **Circuit breaker**: `store.NewCircuitBreaker` gives each store operation a timeout, and fails fast while the store has problems. With an unreachable Redis and `WithFailOpen`, a request took 25 seconds. With the circuit breaker, the slowest of 1000 requests took 101 ms.
+- **Leases for the concurrency limiter**: `Concurrency.Acquire` returns a `Lease`. `Lease.Release` is idempotent and runs also when the context is canceled. `Lease.Extend` renews a lease. `WithLeaseTTL` sets the time to live.
+- **Sliding window counter**: `NewSlidingWindowCounter` estimates a sliding window with three numbers for each key.
+- **Peek, Refund and Reset**: All limiters except `Concurrency` can read the state of a key, give back units and remove the data of a key. `Concurrency` has `Peek` and `Reset`.
+- **`All`**: Applies many limiters to each request. If one limiter rejects the request, it gives back the units of the others.
+- **`Selector`**: Selects a limiter for each request, for different limits for different clients.
+- **Trusted proxies**: `httplimit.KeyByForwardedFor` and `grpclimit.KeyByForwardedFor` read `X-Forwarded-For` from right to left and stop at the first address that is not a trusted proxy. The new package `clientip` contains the functions.
+- **Header styles**: `httplimit.WithHeaderStyle` selects `RateLimit-*`, `X-RateLimit-*`, the structured fields of the current IETF draft, or no headers.
+- **Logging**: `httplimit.WithLogger` and `grpclimit.WithLogger` take a `*slog.Logger`.
+- **Lease renewal for streams**: `grpclimit.WithLeaseRenewal`.
+- **Memory limits**: The memory store and the deny cache keep at most 1,000,000 keys by default. `store.WithMaxKeys` changes the maximum.
+- **`Result.FailedOpen`**: True when the limiter permitted a request because the store failed. The middlewares do not send rate-limit headers for these results.
+- **`Event.KeyHash`**: Identifies a key in logs without the key itself.
+- **Redis time**: The Redis store uses the clock of the Redis server. The clocks of the computers that use the same Redis server do not have to be synchronized. `store.WithLocalTime` uses the time of the limiter.
+- **Compatible servers**: CI tests Redis 6.2, 7.4 and 8.12, Valkey 8.1 and 9.2, and Dragonfly v2.0.2.
+
+### Fixed
+- **Concurrency slots that leaked were never free**: The counter got a new time to live at each change. With traffic on the key, the slots of crashed requests stayed in use.
+- **Limiters of the same type shared data**: Two limiters with the default prefix and different settings used the same keys.
+- **Fixed window with Redis**: The window now starts at the same time for all processes.
+- **`Wait`**: It asked a concurrency limiter every 10 ms. Now it backs off, with a random time, up to one second.
+- **`Concurrency.Release`**: A second call freed the slot of a different request. Leases fix this.
+
+### Deprecated
+- `Concurrency.Release(ctx, key)` and `Concurrency.ReleaseN`. Use `Concurrency.Acquire` and `Lease.Release`.
+- `store.Store.Counter`. The limiters do not use it.
+
 ## [v2.0.0] - 2026-12-07
 This is a major version. The module path is now `github.com/neelp03/throttlex/v2`. To change your code, read [Migrate to v2](docs/migrating-to-v2.md).
 

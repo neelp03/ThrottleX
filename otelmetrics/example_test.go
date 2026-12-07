@@ -5,7 +5,7 @@ import (
 
 	"go.opentelemetry.io/otel"
 
-	"github.com/neelp03/throttlex/v2/otelmetrics"
+	"github.com/neelp03/throttlex/otelmetrics/v2"
 	"github.com/neelp03/throttlex/v2/ratelimiter"
 	"github.com/neelp03/throttlex/v2/store"
 )

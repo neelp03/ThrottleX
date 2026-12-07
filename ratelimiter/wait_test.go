@@ -3,6 +3,7 @@ package ratelimiter
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -81,5 +82,36 @@ func TestWaitN_InvalidN(t *testing.T) {
 	limiter, _ := NewTokenBucket(store.NewMemoryStore(), 2, 1)
 	if err := WaitN(context.Background(), limiter, "user1", 3); !errors.Is(err, ErrInvalidN) {
 		t.Errorf("WaitN error = %v, want ErrInvalidN", err)
+	}
+}
+
+// countingStore counts the calls to Acquire.
+type countingStore struct {
+	store.Store
+	calls atomic.Int64
+}
+
+func (c *countingStore) Acquire(ctx context.Context, key string, now time.Time, lease string, n, limit int64, ttl time.Duration) (store.Result, error) {
+	c.calls.Add(1)
+	return c.Store.Acquire(ctx, key, now, lease, n, limit, ttl)
+}
+
+func TestWaitN_BacksOff(t *testing.T) {
+	// Before v2.1.0, Wait asked a Concurrency limiter every 10ms
+	s := &countingStore{Store: store.NewMemoryStore()}
+	limiter, _ := NewConcurrency(s, 1)
+	if err := Wait(context.Background(), limiter, "user1"); err != nil {
+		t.Fatalf("Wait failed: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+	defer cancel()
+	before := s.calls.Load()
+	if err := Wait(ctx, limiter, "user1"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Wait error = %v, want context.DeadlineExceeded", err)
+	}
+	// The backoff doubles from 10ms: about 6 tries in 600ms, not 60
+	if calls := s.calls.Load() - before; calls > 15 {
+		t.Errorf("Wait asked the store %d times in 600ms, want at most 15", calls)
 	}
 }

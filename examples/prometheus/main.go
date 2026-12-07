@@ -8,7 +8,7 @@ import (
 	"go.opentelemetry.io/otel/exporters/prometheus"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 
-	"github.com/neelp03/throttlex/v2/otelmetrics"
+	"github.com/neelp03/throttlex/otelmetrics/v2"
 	"github.com/neelp03/throttlex/v2/ratelimiter"
 	"github.com/neelp03/throttlex/v2/store"
 )

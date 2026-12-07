@@ -3,6 +3,7 @@ package ratelimiter
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"time"
 
@@ -17,8 +18,6 @@ import (
 // work in the store than a TokenBucket.
 type GCRA struct {
 	base
-	capacity int64
-	interval time.Duration
 }
 
 // NewGCRA makes a GCRA limiter. The capacity is the largest burst of requests.
@@ -36,23 +35,42 @@ func NewGCRA(s store.Store, capacity int, rate float64, opts ...Option) (*GCRA, 
 	if interval <= 0 {
 		return nil, errors.New("ratelimiter: rate is too high")
 	}
-	b, err := newBase(s, GCRAPolicy, "gcra", opts)
+	b, err := newBase(s, GCRAPolicy, "gcra", fmt.Sprintf("%d/%g", capacity, rate), int64(capacity), opts,
+		func(ctx context.Context, storeKey string, now time.Time, n int64) (Result, error) {
+			r, err := s.GCRA(ctx, storeKey, now, n, interval, int64(capacity))
+			return result(r, int64(capacity)), err
+		})
 	if err != nil {
 		return nil, err
 	}
-	return &GCRA{base: b, capacity: int64(capacity), interval: interval}, nil
+	return &GCRA{base: b}, nil
 }
 
 // Allow records one request for the key.
 func (l *GCRA) Allow(ctx context.Context, key string) (Result, error) {
-	return l.AllowN(ctx, key, 1)
+	return l.allowN(ctx, key, 1)
 }
 
-// AllowN records a request that uses n units for the key, if n units are
-// available. A rejected request does not use units.
+// AllowN records a request that uses n units for the key, if n units are available.
+// A rejected request does not use units.
 func (l *GCRA) AllowN(ctx context.Context, key string, n int) (Result, error) {
-	return l.allow(ctx, key, n, l.capacity, func(storeKey string, now time.Time) (Result, error) {
-		r, err := l.store.GCRA(ctx, storeKey, now, int64(n), l.interval, l.capacity)
-		return result(r, l.capacity), err
-	})
+	return l.allowN(ctx, key, n)
+}
+
+// Peek returns the state of the key without a change. Allowed is true if a
+// request of one unit can succeed now. RetryAfter is zero.
+func (l *GCRA) Peek(ctx context.Context, key string) (Result, error) {
+	return l.peek(ctx, key)
+}
+
+// Refund gives back n units of the key, for example for a request that the
+// limiter permitted but that your application did not do. It runs also when
+// ctx is canceled.
+func (l *GCRA) Refund(ctx context.Context, key string, n int) error {
+	return l.refund(ctx, key, n)
+}
+
+// Reset removes the data of the key. Then the key has all of its units again.
+func (l *GCRA) Reset(ctx context.Context, key string) error {
+	return l.reset(ctx, key)
 }

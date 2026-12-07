@@ -50,13 +50,20 @@ jobs:
           REDIS_ADDR: localhost:6379
         run: go test -race -coverprofile=coverage.out ./...
 
+      - name: Run Tests of the Integration Modules
+        run: |
+          for module in grpclimit otelmetrics; do
+            (cd "$module" && go test -race -coverprofile=coverage.out ./...)
+          done
+
       - name: Upload Coverage to Codecov
         if: matrix.go-version == '1.26.x'
         uses: codecov/codecov-action@v7
         with:
-          files: coverage.out
+          files: coverage.out,grpclimit/coverage.out,otelmetrics/coverage.out
           flags: unittests
-          fail_ci_if_error: true
+          # Pull requests from forks do not get secrets, so their upload can fail
+          fail_ci_if_error: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
           token: ${{ secrets.CODECOV_TOKEN }}
 
       - name: Run Benchmarks Once
@@ -71,7 +78,55 @@ jobs:
           go test -run '^$' -fuzz FuzzValidateKey -fuzztime 10s ./ratelimiter
 
       - name: Security Scan
-        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+        run: |
+          for module in . grpclimit otelmetrics; do
+            (cd "$module" && go run golang.org/x/vuln/cmd/govulncheck@latest ./...)
+          done
+
+  # Run the tests on each supported server. The scripts use TIME, ZPOPMIN,
+  # ZPOPMAX and ZADD XX, so each server must support them in Lua.
+  servers:
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        server:
+          - redis:6.2
+          - redis:7.4
+          - redis:8.12
+          - valkey/valkey:8.1
+          - valkey/valkey:9.2
+          - docker.dragonflydb.io/dragonflydb/dragonfly:v2.0.2
+
+    services:
+      redis:
+        image: ${{ matrix.server }}
+        ports:
+          - 6379:6379
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: stable
+
+      - name: Wait for the Server
+        run: |
+          for i in $(seq 1 30); do
+            (echo > /dev/tcp/localhost/6379) 2>/dev/null && exit 0
+            sleep 1
+          done
+          echo "The server did not start." >&2
+          exit 1
+
+      - name: Run Tests
+        env:
+          REDIS_ADDR: localhost:6379
+        run: go test -race ./store ./ratelimiter ./tests
 
   examples:
     runs-on: ubuntu-latest
@@ -84,6 +139,20 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version: stable
+
+      - name: Lint grpclimit
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.15
+          working-directory: grpclimit
+          args: --timeout=5m
+
+      - name: Lint otelmetrics
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.15
+          working-directory: otelmetrics
+          args: --timeout=5m
 
       - name: Lint Examples
         uses: golangci/golangci-lint-action@v9
