@@ -305,3 +305,9 @@ func TestWithLogger(t *testing.T) {
 
 // downStore is a store whose token bucket fails.
 type downStore struct{ store.Unimplemented }
+
+func TestKeyByForwardedFor_NoRemoteAddress(t *testing.T) {
+	if _, err := KeyByForwardedFor(nil)(request("")); !errors.Is(err, ErrNoKey) {
+		t.Errorf("error = %v, want ErrNoKey", err)
+	}
+}

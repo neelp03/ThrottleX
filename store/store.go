@@ -201,10 +201,10 @@ func gcraResult(allowed bool, tat, now time.Time, n int64, interval time.Duratio
 	r := Result{
 		Allowed:    allowed,
 		Remaining:  max(0, int64((tolerance-used)/interval)),
-		ResetAfter: used,
+		ResetAfter: ceilMicro(used),
 	}
 	if !allowed {
-		r.RetryAfter = max(0, used+time.Duration(n)*interval-tolerance)
+		r.RetryAfter = ceilMicro(used + time.Duration(n)*interval - tolerance)
 	}
 	return r
 }
@@ -216,10 +216,10 @@ func gcraResult(allowed bool, tat, now time.Time, n int64, interval time.Duratio
 func slidingWindowResult(allowed bool, count int64, newest, retryEntry, now time.Time, window time.Duration, limit int64) Result {
 	r := Result{Allowed: allowed, Remaining: max(0, limit-count)}
 	if count > 0 {
-		r.ResetAfter = max(0, newest.Add(window).Sub(now))
+		r.ResetAfter = ceilMicro(newest.Add(window).Sub(now))
 	}
 	if !allowed {
-		r.RetryAfter = max(0, retryEntry.Add(window).Sub(now))
+		r.RetryAfter = ceilMicro(retryEntry.Add(window).Sub(now))
 	}
 	return r
 }
@@ -293,6 +293,16 @@ func windowCounterResult(allowed bool, number, current, previous int64, now time
 // leaseResult makes the Result of Acquire. inUse is the number of units in use after the operation.
 func leaseResult(allowed bool, inUse, limit int64) Result {
 	return Result{Allowed: allowed, Remaining: max(0, limit-inUse)}
+}
+
+// ceilMicro rounds d up to the next microsecond. All times in a Result are
+// whole microseconds, rounded up, so that a caller with a clock that has
+// microsecond resolution does not wake too early. Negative values become zero.
+func ceilMicro(d time.Duration) time.Duration {
+	if d <= 0 {
+		return 0
+	}
+	return (d + time.Microsecond - 1).Truncate(time.Microsecond)
 }
 
 // seconds converts s seconds to a Duration. It rounds up to the next

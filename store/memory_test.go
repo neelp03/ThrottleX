@@ -119,3 +119,38 @@ func TestMemoryStore_SweepsExpiredKeys(t *testing.T) {
 		}
 	}
 }
+
+func TestExpiringMap_EvictsFromSample(t *testing.T) {
+	m := newExpiringMap[int](3)
+	now := time.Now()
+	m.get("", now)
+	m.lastSweep = now // A recent sweep: evict does not scan the map again
+	for i, k := range []string{"a", "b", "c"} {
+		m.set(k, i, now.Add(time.Duration(i+1)*time.Hour))
+	}
+	m.set("d", 4, now.Add(time.Hour))
+	if m.len() != 3 {
+		t.Errorf("the map has %d entries, want 3", m.len())
+	}
+	if _, ok := m.entries["d"]; !ok {
+		t.Error("the new entry is not in the map")
+	}
+}
+
+func TestMemoryStore_ReleasePartOfALease(t *testing.T) {
+	s := NewMemoryStore()
+	ctx := context.Background()
+	now := time.Now()
+	_, _ = s.Acquire(ctx, "key", now, "a", 3, 5, time.Hour)
+	// Release 2 of the 3 oldest units
+	if err := s.Release(ctx, "key", "", 2); err != nil {
+		t.Fatalf("Release failed: %v", err)
+	}
+	r, _ := s.Acquire(ctx, "key", now, "", 0, 5, time.Hour)
+	if r.Remaining != 4 {
+		t.Errorf("%d units are free, want 4", r.Remaining)
+	}
+	if err := s.Release(ctx, "missing", "a", 1); err != nil {
+		t.Errorf("Release of a missing key = %v, want nil", err)
+	}
+}
