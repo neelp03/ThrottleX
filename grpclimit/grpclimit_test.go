@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -195,7 +196,7 @@ func TestKeyByPeerIP(t *testing.T) {
 		wantErr bool
 	}{
 		{&net.TCPAddr{IP: net.ParseIP("192.0.2.1"), Port: 1234}, "192.0.2.1", false},
-		{&net.TCPAddr{IP: net.ParseIP("2001:db8::1"), Port: 1234}, "2001:db8::1", false},
+		{&net.TCPAddr{IP: net.ParseIP("2001:db8::1"), Port: 1234}, "2001:db8::/64", false},
 		{&net.UnixAddr{Name: "/tmp/socket", Net: "unix"}, "/tmp/socket", false},
 		{nil, "", true},
 	}
@@ -208,5 +209,70 @@ func TestKeyByPeerIP(t *testing.T) {
 	}
 	if _, err := KeyByPeerIP(context.Background(), ""); !errors.Is(err, ErrNoKey) {
 		t.Errorf("no peer: error = %v, want ErrNoKey", err)
+	}
+}
+
+func TestKeyByForwardedFor(t *testing.T) {
+	trusted := []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}
+	keyFunc := KeyByForwardedFor(trusted)
+	call := func(remote string, forwardedFor ...string) (string, error) {
+		ctx := peer.NewContext(context.Background(), &peer.Peer{Addr: &net.TCPAddr{IP: net.ParseIP(remote), Port: 1}})
+		if len(forwardedFor) > 0 {
+			ctx = metadata.NewIncomingContext(ctx, metadata.Pairs("x-forwarded-for", forwardedFor[0]))
+		}
+		return keyFunc(ctx, "/svc/Method")
+	}
+
+	if key, err := call("10.0.0.1", "198.51.100.1"); err != nil || key != "198.51.100.1" {
+		t.Errorf("behind a trusted proxy: key = %q, %v", key, err)
+	}
+	if key, err := call("10.0.0.1", "203.0.113.9, 198.51.100.1"); err != nil || key != "198.51.100.1" {
+		t.Errorf("fake address on the left: key = %q, %v", key, err)
+	}
+	if key, err := call("198.51.100.3", "198.51.100.4"); err != nil || key != "198.51.100.3" {
+		t.Errorf("direct client: key = %q, %v", key, err)
+	}
+	if _, err := call("10.0.0.1", "garbage"); !errors.Is(err, ErrNoKey) {
+		t.Errorf("address that is not valid: error = %v, want ErrNoKey", err)
+	}
+	if _, err := keyFunc(context.Background(), ""); !errors.Is(err, ErrNoKey) {
+		t.Errorf("no peer: error = %v, want ErrNoKey", err)
+	}
+}
+
+func TestStreamServerInterceptor_LeaseRenewal(t *testing.T) {
+	// The lease TTL is 100ms, but the stream stays open for 400ms. With
+	// renewal, the stream keeps its slot during all of this time.
+	limiter, _ := ratelimiter.NewConcurrency(store.NewMemoryStore(), 1, ratelimiter.WithLeaseTTL(100*time.Millisecond))
+	client := newClient(t, limiter, WithLeaseRenewal(30*time.Millisecond))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stream, err := client.Watch(ctx, &healthpb.HealthCheckRequest{})
+	if err != nil {
+		t.Fatalf("Watch failed: %v", err)
+	}
+	if _, err := stream.Recv(); err != nil {
+		t.Fatalf("Recv failed: %v", err)
+	}
+
+	time.Sleep(400 * time.Millisecond)
+	if _, err := client.Check(context.Background(), &healthpb.HealthCheckRequest{}); status.Code(err) != codes.ResourceExhausted {
+		t.Errorf("after 400ms: code %v, want ResourceExhausted: the stream must keep its slot", status.Code(err))
+	}
+}
+
+type downStore struct{ store.Unimplemented }
+
+func TestFailedOpenHasNoHeaders(t *testing.T) {
+	limiter, _ := ratelimiter.NewTokenBucket(downStore{}, 10, 1, ratelimiter.WithFailOpen())
+	client := newClient(t, limiter)
+
+	var header metadata.MD
+	if _, err := client.Check(context.Background(), &healthpb.HealthCheckRequest{}, grpc.Header(&header)); err != nil {
+		t.Fatalf("call failed: %v", err)
+	}
+	if got := header.Get("ratelimit-remaining"); len(got) != 0 {
+		t.Errorf("ratelimit-remaining = %v, want no value: the store failed", got)
 	}
 }

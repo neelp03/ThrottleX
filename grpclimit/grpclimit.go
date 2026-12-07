@@ -14,9 +14,9 @@ package grpclimit
 import (
 	"context"
 	"errors"
-	"log"
+	"log/slog"
 	"math"
-	"net"
+	"net/netip"
 	"strconv"
 	"time"
 
@@ -28,6 +28,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/durationpb"
 
+	"github.com/neelp03/throttlex/v2/clientip"
 	"github.com/neelp03/throttlex/v2/ratelimiter"
 )
 
@@ -38,25 +39,51 @@ var ErrNoKey = errors.New("grpclimit: no key in the call")
 // The fullMethod has the form "/package.Service/Method".
 type KeyFunc func(ctx context.Context, fullMethod string) (string, error)
 
-// KeyByPeerIP uses the IP address of the client as the key.
+// KeyByPeerIP uses the IP address of the connection as the key. An IPv6
+// address becomes its /64 network, because one client usually has a full /64
+// network. For a Unix socket, the key is the path of the socket.
 //
-// If your server is behind a proxy or a load balancer, the client address is
-// the address of the proxy. Then all clients share one limit. In this
-// condition, use KeyByMetadata with a metadata key that your proxy sets.
+// If your server is behind a proxy or a load balancer, the address of the
+// connection is the address of the proxy. Then all clients share one limit.
+// In this condition, use KeyByForwardedFor.
 func KeyByPeerIP(ctx context.Context, _ string) (string, error) {
 	p, ok := peer.FromContext(ctx)
-	if !ok || p.Addr == nil {
+	if !ok || p.Addr == nil || p.Addr.String() == "" {
 		return "", ErrNoKey
 	}
-	host, _, err := net.SplitHostPort(p.Addr.String())
+	addr, err := clientip.ParseHostPort(p.Addr.String())
 	if err != nil {
-		// The address has no port, for example a Unix socket
-		host = p.Addr.String()
+		// The address is not an IP address, for example a Unix socket
+		return p.Addr.String(), nil
 	}
-	if host == "" {
-		return "", ErrNoKey
+	return clientip.Key(addr), nil
+}
+
+// KeyByForwardedFor uses the IP address of the client as the key, for a
+// server behind proxies, for example Envoy. trusted contains the networks of
+// your proxies. For proxies in your private network, use
+// clientip.PrivateNetworks().
+//
+// The KeyFunc reads the x-forwarded-for metadata from right to left. It uses
+// the first address that is not a trusted proxy. If the connection does not
+// come from a trusted proxy, the KeyFunc uses the address of the connection.
+// An IPv6 address becomes its /64 network.
+func KeyByForwardedFor(trusted []netip.Prefix) KeyFunc {
+	return func(ctx context.Context, _ string) (string, error) {
+		p, ok := peer.FromContext(ctx)
+		if !ok || p.Addr == nil {
+			return "", ErrNoKey
+		}
+		remote, err := clientip.ParseHostPort(p.Addr.String())
+		if err != nil {
+			return "", ErrNoKey
+		}
+		addr, err := clientip.FromForwardedFor(remote, metadata.ValueFromIncomingContext(ctx, "x-forwarded-for"), trusted)
+		if err != nil {
+			return "", ErrNoKey
+		}
+		return clientip.Key(addr), nil
 	}
-	return host, nil
 }
 
 // KeyByMetadata uses the first value of the incoming metadata key as the key.
@@ -85,15 +112,29 @@ func WithCost(cost func(ctx context.Context, fullMethod string) int) Option {
 	return func(i *interceptor) { i.cost = cost }
 }
 
+// WithLogger sets the logger for errors of the limiter. The default is slog.Default().
+func WithLogger(logger *slog.Logger) Option {
+	return func(i *interceptor) { i.logger = logger }
+}
+
+// WithLeaseRenewal makes the stream interceptor renew the lease of a
+// Concurrency limiter after each interval, while the stream is open. Use it
+// for streams that can stay open longer than the lease TTL of the limiter.
+// Set the interval to less than the lease TTL, for example a third of it.
+// The default is no renewal.
+func WithLeaseRenewal(interval time.Duration) Option {
+	return func(i *interceptor) { i.renewal = interval }
+}
+
 // UnaryServerInterceptor returns an interceptor that applies the limiter to unary calls.
 func UnaryServerInterceptor(limiter ratelimiter.Limiter, opts ...Option) grpc.UnaryServerInterceptor {
 	i := newInterceptor(limiter, opts)
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-		release, err := i.check(ctx, info.FullMethod, func(md metadata.MD) { _ = grpc.SetHeader(ctx, md) })
+		lease, n, err := i.check(ctx, info.FullMethod, func(md metadata.MD) { _ = grpc.SetHeader(ctx, md) })
 		if err != nil {
 			return nil, err
 		}
-		defer release()
+		defer i.release(ctx, lease, n)
 		return handler(ctx, req)
 	}
 }
@@ -104,11 +145,17 @@ func UnaryServerInterceptor(limiter ratelimiter.Limiter, opts ...Option) grpc.Un
 func StreamServerInterceptor(limiter ratelimiter.Limiter, opts ...Option) grpc.StreamServerInterceptor {
 	i := newInterceptor(limiter, opts)
 	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
-		release, err := i.check(ss.Context(), info.FullMethod, func(md metadata.MD) { _ = ss.SetHeader(md) })
+		ctx := ss.Context()
+		lease, n, err := i.check(ctx, info.FullMethod, func(md metadata.MD) { _ = ss.SetHeader(md) })
 		if err != nil {
 			return err
 		}
-		defer release()
+		defer i.release(ctx, lease, n)
+		if i.renewal > 0 && lease != nil {
+			stop := make(chan struct{})
+			defer close(stop)
+			go i.renew(ctx, lease, stop)
+		}
 		return handler(srv, ss)
 	}
 }
@@ -117,12 +164,8 @@ type interceptor struct {
 	limiter ratelimiter.Limiter
 	keyFunc KeyFunc
 	cost    func(ctx context.Context, fullMethod string) int
-}
-
-// releaser is a limiter that must release units after the call, for
-// example a ratelimiter.Concurrency limiter.
-type releaser interface {
-	ReleaseN(ctx context.Context, key string, n int) error
+	logger  *slog.Logger
+	renewal time.Duration
 }
 
 func newInterceptor(limiter ratelimiter.Limiter, opts []Option) *interceptor {
@@ -130,6 +173,7 @@ func newInterceptor(limiter ratelimiter.Limiter, opts []Option) *interceptor {
 		limiter: limiter,
 		keyFunc: KeyByPeerIP,
 		cost:    func(context.Context, string) int { return 1 },
+		logger:  slog.Default(),
 	}
 	for _, opt := range opts {
 		opt(i)
@@ -138,36 +182,60 @@ func newInterceptor(limiter ratelimiter.Limiter, opts []Option) *interceptor {
 }
 
 // check applies the limit to a call and sends the header metadata. It returns
-// a function to call when the call is complete, or a status error.
-func (i *interceptor) check(ctx context.Context, fullMethod string, setHeader func(metadata.MD)) (release func(), err error) {
+// the lease of the call, which can be nil, or a status error.
+func (i *interceptor) check(ctx context.Context, fullMethod string, setHeader func(metadata.MD)) (*ratelimiter.Lease, int, error) {
 	key, err := i.keyFunc(ctx, fullMethod)
 	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
+		return nil, 0, status.Error(codes.InvalidArgument, err.Error())
 	}
 	n := i.cost(ctx, fullMethod)
 
-	result, err := i.limiter.AllowN(ctx, key, n)
+	var lease *ratelimiter.Lease
+	var result ratelimiter.Result
+	if a, ok := i.limiter.(ratelimiter.Acquirer); ok {
+		lease, result, err = a.AcquireN(ctx, key, n)
+	} else {
+		result, err = i.limiter.AllowN(ctx, key, n)
+	}
 	if err != nil {
 		if errors.Is(err, ratelimiter.ErrInvalidKey) || errors.Is(err, ratelimiter.ErrInvalidN) {
-			return nil, status.Error(codes.InvalidArgument, err.Error())
+			return nil, 0, status.Error(codes.InvalidArgument, err.Error())
 		}
-		log.Printf("grpclimit: rate limiter error: %v", err)
-		return nil, status.Error(codes.Unavailable, "rate limiter is not available")
+		i.logger.Log(context.WithoutCancel(ctx), slog.LevelError, "grpclimit: rate limiter error", "error", err)
+		return nil, 0, status.Error(codes.Unavailable, "rate limiter is not available")
 	}
 
-	setHeader(headers(result))
+	// After a failure of the store, the remaining units are not known
+	if !result.FailedOpen {
+		setHeader(headers(result))
+	}
 	if !result.Allowed {
-		return nil, exhausted(result)
+		return nil, 0, exhausted(result)
 	}
+	return lease, n, nil
+}
 
-	if l, ok := i.limiter.(releaser); ok {
-		return func() {
-			if err := l.ReleaseN(ctx, key, n); err != nil {
-				log.Printf("grpclimit: cannot release %d units of the key %q: %v", n, key, err)
-			}
-		}, nil
+// release releases the lease of a call and logs an error.
+func (i *interceptor) release(ctx context.Context, lease *ratelimiter.Lease, n int) {
+	if err := lease.Release(ctx); err != nil {
+		i.logger.Log(context.WithoutCancel(ctx), slog.LevelError, "grpclimit: cannot release a lease", "units", n, "error", err)
 	}
-	return func() {}, nil
+}
+
+// renew extends the lease after each renewal interval, until stop is closed.
+func (i *interceptor) renew(ctx context.Context, lease *ratelimiter.Lease, stop <-chan struct{}) {
+	ticker := time.NewTicker(i.renewal)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			if err := lease.Extend(context.WithoutCancel(ctx)); err != nil {
+				i.logger.Log(context.WithoutCancel(ctx), slog.LevelWarn, "grpclimit: cannot renew a lease", "error", err)
+			}
+		}
+	}
 }
 
 // headers returns the rate-limit header metadata for the result.

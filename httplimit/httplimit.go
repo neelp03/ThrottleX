@@ -6,25 +6,22 @@
 // [Middleware.Check] in a gin handler. For echo, use echo.WrapMiddleware.
 // For fiber, use the adaptor package of fiber.
 //
-// For each request, the middleware sets these headers:
-//
-//   - RateLimit-Limit: the maximum number of units for the key.
-//   - RateLimit-Remaining: the number of units that the client can use now.
-//   - RateLimit-Reset: the number of seconds until the key has all of its units again.
-//   - Retry-After: the number of seconds until the client can try again.
-//     The middleware sets it only when it rejects a request.
+// The middleware sets rate-limit headers on each response. Use
+// [WithHeaderStyle] to select the headers. When it rejects a request with a
+// known retry time, it also sets the Retry-After header.
 package httplimit
 
 import (
 	"context"
 	"errors"
-	"log"
+	"log/slog"
 	"math"
-	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"time"
 
+	"github.com/neelp03/throttlex/v2/clientip"
 	"github.com/neelp03/throttlex/v2/ratelimiter"
 )
 
@@ -34,31 +31,51 @@ var ErrNoKey = errors.New("httplimit: no key in the request")
 // KeyFunc returns the key of a request. All requests with the same key share one limit.
 type KeyFunc func(r *http.Request) (string, error)
 
-// KeyByIP uses the IP address of the client as the key. It uses the remote
-// address of the connection.
+// KeyByIP uses the IP address of the connection as the key. An IPv6 address
+// becomes its /64 network, because one client usually has a full /64 network.
 //
-// If your server is behind a proxy or a load balancer, the remote address is
-// the address of the proxy. Then all clients share one limit. In this
-// condition, use KeyByHeader with a header that your proxy sets.
+// If your server is behind a proxy or a load balancer, the address of the
+// connection is the address of the proxy. Then all clients share one limit.
+// In this condition, use KeyByForwardedFor.
 func KeyByIP(r *http.Request) (string, error) {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	addr, err := clientip.ParseHostPort(r.RemoteAddr)
 	if err != nil {
-		// RemoteAddr has no port, for example in some tests
-		host = r.RemoteAddr
-	}
-	if host == "" {
 		return "", ErrNoKey
 	}
-	return host, nil
+	return clientip.Key(addr), nil
+}
+
+// KeyByForwardedFor uses the IP address of the client as the key, for a
+// server behind proxies or load balancers. trusted contains the networks of
+// your proxies. For proxies in your private network, use
+// clientip.PrivateNetworks().
+//
+// The KeyFunc reads the X-Forwarded-For headers from right to left. It uses
+// the first address that is not a trusted proxy. A client cannot change this
+// address, because a client can only add addresses on the left. If the
+// connection does not come from a trusted proxy, the KeyFunc uses the address
+// of the connection. An IPv6 address becomes its /64 network.
+func KeyByForwardedFor(trusted []netip.Prefix) KeyFunc {
+	return func(r *http.Request) (string, error) {
+		remote, err := clientip.ParseHostPort(r.RemoteAddr)
+		if err != nil {
+			return "", ErrNoKey
+		}
+		addr, err := clientip.FromForwardedFor(remote, r.Header.Values("X-Forwarded-For"), trusted)
+		if err != nil {
+			return "", ErrNoKey
+		}
+		return clientip.Key(addr), nil
+	}
 }
 
 // KeyByHeader uses the value of the header as the key. For example, use
 // KeyByHeader("X-API-Key") to limit each API key. If the request does not
 // have the header, the KeyFunc returns ErrNoKey.
 //
-// Use only a header that clients cannot change, or a header that identifies
-// the client, for example an API key. A client can send a different value
-// for each request to get a new limit.
+// Use only a header that identifies the client, for example an API key that
+// your server checks. A client can send a different value for each request
+// to get a new limit. For client addresses, use KeyByForwardedFor.
 func KeyByHeader(name string) KeyFunc {
 	return func(r *http.Request) (string, error) {
 		if v := r.Header.Get(name); v != "" {
@@ -67,6 +84,28 @@ func KeyByHeader(name string) KeyFunc {
 		return "", ErrNoKey
 	}
 }
+
+// HeaderStyle selects the rate-limit headers that the middleware sets.
+type HeaderStyle int
+
+const (
+	// HeadersRateLimit sets RateLimit-Limit, RateLimit-Remaining and
+	// RateLimit-Reset (seconds). These are the headers of the early IETF drafts.
+	// This is the default.
+	HeadersRateLimit HeaderStyle = iota
+	// HeadersXRateLimit sets X-RateLimit-Limit, X-RateLimit-Remaining and
+	// X-RateLimit-Reset (seconds). Many APIs and clients use these headers.
+	HeadersXRateLimit
+	// HeadersStructured sets the structured fields of the current IETF draft
+	// (draft-ietf-httpapi-ratelimit-headers): RateLimit-Policy with the quota
+	// (q), and RateLimit with the remaining units (r) and the seconds until
+	// reset (t). For example: RateLimit-Policy: "default";q=100 and
+	// RateLimit: "default";r=42;t=30.
+	HeadersStructured
+	// HeadersNone sets no rate-limit headers. The middleware still sets
+	// Retry-After when it rejects a request.
+	HeadersNone
+)
 
 // Option changes a setting of the middleware.
 type Option func(*Middleware)
@@ -96,6 +135,16 @@ func WithErrorHandler(h func(w http.ResponseWriter, r *http.Request, err error))
 	return func(m *Middleware) { m.onError = h }
 }
 
+// WithHeaderStyle selects the rate-limit headers. The default is HeadersRateLimit.
+func WithHeaderStyle(style HeaderStyle) Option {
+	return func(m *Middleware) { m.headers = style }
+}
+
+// WithLogger sets the logger for errors of the limiter. The default is slog.Default().
+func WithLogger(logger *slog.Logger) Option {
+	return func(m *Middleware) { m.logger = logger }
+}
+
 // Middleware applies a rate limiter to HTTP requests.
 type Middleware struct {
 	limiter ratelimiter.Limiter
@@ -103,25 +152,26 @@ type Middleware struct {
 	cost    func(r *http.Request) int
 	denied  http.Handler
 	onError func(w http.ResponseWriter, r *http.Request, err error)
+	headers HeaderStyle
+	logger  *slog.Logger
 }
 
-// releaser is a limiter that must release units after the request, for
-// example a ratelimiter.Concurrency limiter.
-type releaser interface {
-	ReleaseN(ctx context.Context, key string, n int) error
-}
-
-// New makes a Middleware that applies the limiter.
+// New makes a Middleware that applies the limiter. If the limiter is a
+// ratelimiter.Acquirer, for example a Concurrency limiter, the middleware
+// releases the slots of each request when the request is complete.
 func New(limiter ratelimiter.Limiter, opts ...Option) *Middleware {
 	m := &Middleware{
 		limiter: limiter,
 		keyFunc: KeyByIP,
 		cost:    func(*http.Request) int { return 1 },
 		denied:  http.HandlerFunc(tooManyRequests),
-		onError: defaultErrorHandler,
+		logger:  slog.Default(),
 	}
 	for _, opt := range opts {
 		opt(m)
+	}
+	if m.onError == nil {
+		m.onError = m.defaultErrorHandler
 	}
 	return m
 }
@@ -152,37 +202,60 @@ func (m *Middleware) Check(w http.ResponseWriter, r *http.Request) (release func
 	}
 	n := m.cost(r)
 
-	result, err := m.limiter.AllowN(r.Context(), key, n)
+	var lease *ratelimiter.Lease
+	var result ratelimiter.Result
+	if a, isAcquirer := m.limiter.(ratelimiter.Acquirer); isAcquirer {
+		lease, result, err = a.AcquireN(r.Context(), key, n)
+	} else {
+		result, err = m.limiter.AllowN(r.Context(), key, n)
+	}
 	if err != nil {
 		m.onError(w, r, err)
 		return nil, false
 	}
 
-	setHeaders(w.Header(), result)
+	m.setHeaders(w.Header(), result)
 	if !result.Allowed {
 		m.denied.ServeHTTP(w, r)
 		return nil, false
 	}
 
-	if l, ok := m.limiter.(releaser); ok {
-		return func() {
-			if err := l.ReleaseN(r.Context(), key, n); err != nil {
-				log.Printf("httplimit: cannot release %d units of the key %q: %v", n, key, err)
-			}
-		}, true
-	}
-	return func() {}, true
+	return func() {
+		if err := lease.Release(r.Context()); err != nil {
+			m.logger.Error("httplimit: cannot release a lease", "units", n, "error", err)
+		}
+	}, true
 }
 
 // setHeaders sets the rate-limit headers for the result.
-func setHeaders(h http.Header, r ratelimiter.Result) {
-	h.Set("RateLimit-Limit", strconv.FormatInt(r.Limit, 10))
-	h.Set("RateLimit-Remaining", strconv.FormatInt(r.Remaining, 10))
-	if r.ResetAfter > 0 {
-		h.Set("RateLimit-Reset", seconds(r.ResetAfter))
-	}
+func (m *Middleware) setHeaders(h http.Header, r ratelimiter.Result) {
 	if !r.Allowed && r.RetryAfter > 0 {
 		h.Set("Retry-After", seconds(r.RetryAfter))
+	}
+	// After a failure of the store, the remaining units are not known
+	if r.FailedOpen {
+		return
+	}
+	limit := strconv.FormatInt(r.Limit, 10)
+	remaining := strconv.FormatInt(r.Remaining, 10)
+	switch m.headers {
+	case HeadersRateLimit, HeadersXRateLimit:
+		prefix := "RateLimit-"
+		if m.headers == HeadersXRateLimit {
+			prefix = "X-RateLimit-"
+		}
+		h.Set(prefix+"Limit", limit)
+		h.Set(prefix+"Remaining", remaining)
+		if r.ResetAfter > 0 {
+			h.Set(prefix+"Reset", seconds(r.ResetAfter))
+		}
+	case HeadersStructured:
+		h.Set("RateLimit-Policy", `"default";q=`+limit)
+		value := `"default";r=` + remaining
+		if r.ResetAfter > 0 {
+			value += ";t=" + seconds(r.ResetAfter)
+		}
+		h.Set("RateLimit", value)
 	}
 }
 
@@ -195,11 +268,11 @@ func tooManyRequests(w http.ResponseWriter, _ *http.Request) {
 	http.Error(w, http.StatusText(http.StatusTooManyRequests), http.StatusTooManyRequests)
 }
 
-func defaultErrorHandler(w http.ResponseWriter, _ *http.Request, err error) {
+func (m *Middleware) defaultErrorHandler(w http.ResponseWriter, r *http.Request, err error) {
 	if errors.Is(err, ErrNoKey) || errors.Is(err, ratelimiter.ErrInvalidKey) || errors.Is(err, ratelimiter.ErrInvalidN) {
 		http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
 		return
 	}
-	log.Printf("httplimit: rate limiter error: %v", err)
+	m.logger.Log(context.WithoutCancel(r.Context()), slog.LevelError, "httplimit: rate limiter error", "error", err)
 	http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
 }

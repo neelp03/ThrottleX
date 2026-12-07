@@ -1,11 +1,15 @@
 package httplimit
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -213,3 +217,91 @@ func TestCheck(t *testing.T) {
 		t.Errorf("second request: Check = %v, status %d", allowed, w.Code)
 	}
 }
+
+func TestKeyByIP_IPv6Network(t *testing.T) {
+	// A client with an IPv6 /64 network cannot get a new limit with each address
+	limiter, _ := ratelimiter.NewTokenBucket(store.NewMemoryStore(), 1, 0.001)
+	h := New(limiter).Handler(ok)
+
+	if w := serve(h, request("[2001:db8:1:2::1]:1")); w.Code != http.StatusOK {
+		t.Fatalf("status %d, want 200", w.Code)
+	}
+	if w := serve(h, request("[2001:db8:1:2::ffff]:1")); w.Code != http.StatusTooManyRequests {
+		t.Errorf("another address of the same /64: status %d, want 429", w.Code)
+	}
+	if w := serve(h, request("[2001:db8:1:3::1]:1")); w.Code != http.StatusOK {
+		t.Errorf("another /64: status %d, want 200", w.Code)
+	}
+}
+
+func TestKeyByForwardedFor(t *testing.T) {
+	limiter, _ := ratelimiter.NewTokenBucket(store.NewMemoryStore(), 1, 0.001)
+	trusted := []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}
+	h := New(limiter, WithKeyFunc(KeyByForwardedFor(trusted))).Handler(ok)
+
+	// Behind the proxy 10.0.0.1, two clients have their own limits
+	if w := serve(h, request("10.0.0.1:1", "X-Forwarded-For", "198.51.100.1")); w.Code != http.StatusOK {
+		t.Errorf("client 1: status %d, want 200", w.Code)
+	}
+	if w := serve(h, request("10.0.0.1:1", "X-Forwarded-For", "198.51.100.2")); w.Code != http.StatusOK {
+		t.Errorf("client 2: status %d, want 200", w.Code)
+	}
+	// Client 1 adds a fake address on the left. The proxy adds the real address on the right.
+	if w := serve(h, request("10.0.0.1:1", "X-Forwarded-For", "203.0.113.9, 198.51.100.1")); w.Code != http.StatusTooManyRequests {
+		t.Errorf("client 1 with a fake address: status %d, want 429", w.Code)
+	}
+	// A client that connects directly cannot choose its key with the header
+	if w := serve(h, request("198.51.100.3:1", "X-Forwarded-For", "198.51.100.4")); w.Code != http.StatusOK {
+		t.Errorf("direct client: status %d, want 200", w.Code)
+	}
+	if w := serve(h, request("198.51.100.3:1", "X-Forwarded-For", "198.51.100.5")); w.Code != http.StatusTooManyRequests {
+		t.Errorf("direct client with a new header: status %d, want 429", w.Code)
+	}
+	if w := serve(h, request("10.0.0.1:1", "X-Forwarded-For", "garbage")); w.Code != http.StatusBadRequest {
+		t.Errorf("address that is not valid: status %d, want 400", w.Code)
+	}
+}
+
+func TestWithHeaderStyle(t *testing.T) {
+	tests := []struct {
+		style HeaderStyle
+		want  map[string]string
+	}{
+		{HeadersRateLimit, map[string]string{"RateLimit-Limit": "2", "RateLimit-Remaining": "1", "RateLimit-Reset": "60", "X-RateLimit-Limit": "", "RateLimit": ""}},
+		{HeadersXRateLimit, map[string]string{"X-RateLimit-Limit": "2", "X-RateLimit-Remaining": "1", "X-RateLimit-Reset": "60", "RateLimit-Limit": ""}},
+		{HeadersStructured, map[string]string{"RateLimit-Policy": `"default";q=2`, "RateLimit": `"default";r=1;t=60`, "RateLimit-Limit": ""}},
+		{HeadersNone, map[string]string{"RateLimit-Limit": "", "X-RateLimit-Limit": "", "RateLimit": "", "RateLimit-Policy": ""}},
+	}
+	for _, tt := range tests {
+		limiter, _ := ratelimiter.NewSlidingWindow(store.NewMemoryStore(), 2, time.Minute)
+		h := New(limiter, WithHeaderStyle(tt.style)).Handler(ok)
+		expectHeaders(t, serve(h, request("192.0.2.1:1")), tt.want)
+
+		// Retry-After is in all styles
+		serve(h, request("192.0.2.1:1"))
+		expectHeaders(t, serve(h, request("192.0.2.1:1")), map[string]string{"Retry-After": "60"})
+	}
+}
+
+func TestMiddleware_FailedOpenHasNoHeaders(t *testing.T) {
+	limiter, _ := ratelimiter.NewTokenBucket(downStore{}, 10, 1, ratelimiter.WithFailOpen())
+	w := serve(New(limiter).Handler(ok), request("192.0.2.1:1"))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, want 200", w.Code)
+	}
+	// The remaining units are not known, so the middleware does not send a value
+	expectHeaders(t, w, map[string]string{"RateLimit-Limit": "", "RateLimit-Remaining": ""})
+}
+
+func TestWithLogger(t *testing.T) {
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	h := New(failingLimiter{}, WithLogger(logger)).Handler(ok)
+	serve(h, request("192.0.2.1:1"))
+	if !strings.Contains(logs.String(), "store is down") {
+		t.Errorf("the logger did not get the error: %q", logs.String())
+	}
+}
+
+// downStore is a store whose token bucket fails.
+type downStore struct{ store.Unimplemented }
