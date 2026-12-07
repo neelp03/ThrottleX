@@ -28,7 +28,7 @@ func NewSlidingWindow(s store.Store, limit int, window time.Duration, opts ...Op
 	if window <= 0 {
 		return nil, errors.New("ratelimiter: window must be greater than zero")
 	}
-	b, err := newBase(s, "sw", opts)
+	b, err := newBase(s, SlidingWindowPolicy, "sw", opts)
 	if err != nil {
 		return nil, err
 	}
@@ -43,28 +43,8 @@ func (l *SlidingWindow) Allow(ctx context.Context, key string) (Result, error) {
 // AllowN records a request that uses n units for the key, if the window has
 // n units. A rejected request does not use units.
 func (l *SlidingWindow) AllowN(ctx context.Context, key string, n int) (Result, error) {
-	storeKey, err := l.storeKey(key)
-	if err != nil {
-		return Result{}, err
-	}
-	if err := checkN(n, l.limit); err != nil {
-		return Result{}, err
-	}
-
-	r, err := l.store.SlidingWindow(ctx, storeKey, l.now(), l.window, int64(n), l.limit)
-	if err != nil {
-		return Result{}, err
-	}
-	return result(r, l.limit), nil
-}
-
-// result converts a store result to a Result.
-func result(r store.Result, limit int64) Result {
-	return Result{
-		Allowed:    r.Allowed,
-		Limit:      limit,
-		Remaining:  r.Remaining,
-		RetryAfter: r.RetryAfter,
-		ResetAfter: r.ResetAfter,
-	}
+	return l.allow(ctx, key, n, l.limit, func(storeKey string, now time.Time) (Result, error) {
+		r, err := l.store.SlidingWindow(ctx, storeKey, now, l.window, int64(n), l.limit)
+		return result(r, l.limit), err
+	})
 }

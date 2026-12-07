@@ -74,6 +74,9 @@ func TestRedisStore_ClosedClient(t *testing.T) {
 	if _, err := s.LeakyBucket(ctx, "key", now, 1, 1, 1); err == nil {
 		t.Error("LeakyBucket: expected error from closed client")
 	}
+	if _, err := s.GCRA(ctx, "key", now, 1, time.Second, 1); err == nil {
+		t.Error("GCRA: expected error from closed client")
+	}
 }
 
 func TestRedisStore_KeysExpire(t *testing.T) {
@@ -96,7 +99,11 @@ func TestRedisStore_KeysExpire(t *testing.T) {
 		t.Fatalf("LeakyBucket failed: %v", err)
 	}
 
-	for _, k := range []string{key + ":c", key + ":sw", key + ":tb", key + ":lb"} {
+	if _, err := s.GCRA(ctx, key+":gcra", now, 1, time.Second, 10); err != nil {
+		t.Fatalf("GCRA failed: %v", err)
+	}
+
+	for _, k := range []string{key + ":c", key + ":sw", key + ":tb", key + ":lb", key + ":gcra"} {
 		ttl, err := client.PTTL(ctx, k).Result()
 		if err != nil {
 			t.Fatalf("PTTL failed: %v", err)

@@ -82,6 +82,10 @@ func TestLimiters_InvalidParameters(t *testing.T) {
 		"LeakyBucket capacity":   func() error { _, err := NewLeakyBucket(s, 0, 1); return err },
 		"LeakyBucket rate":       func() error { _, err := NewLeakyBucket(s, 1, 0); return err },
 		"LeakyBucket store":      func() error { _, err := NewLeakyBucket(nil, 1, 1); return err },
+		"GCRA capacity":          func() error { _, err := NewGCRA(s, 0, 1); return err },
+		"GCRA rate":              func() error { _, err := NewGCRA(s, 1, 0); return err },
+		"GCRA rate too high":     func() error { _, err := NewGCRA(s, 1, 1e10); return err },
+		"GCRA store":             func() error { _, err := NewGCRA(nil, 1, 1); return err },
 		"Concurrency limit":      func() error { _, err := NewConcurrency(s, 0); return err },
 		"Concurrency store":      func() error { _, err := NewConcurrency(nil, 1); return err },
 		"empty prefix":           func() error { _, err := NewTokenBucket(s, 1, 1, WithPrefix("")); return err },
@@ -144,6 +148,7 @@ func TestNew(t *testing.T) {
 		{Config{Policy: SlidingWindowPolicy, Limit: 5, Window: time.Second}, &SlidingWindow{}},
 		{Config{Policy: TokenBucketPolicy, Capacity: 10, Rate: 1}, &TokenBucket{}},
 		{Config{Policy: LeakyBucketPolicy, Capacity: 10, Rate: 1}, &LeakyBucket{}},
+		{Config{Policy: GCRAPolicy, Capacity: 10, Rate: 1}, &GCRA{}},
 		{Config{Policy: ConcurrencyPolicy, Limit: 3}, &Concurrency{}},
 	}
 	for _, tt := range tests {
@@ -176,6 +181,8 @@ func typeName(l Limiter) string {
 		return "TokenBucket"
 	case *LeakyBucket:
 		return "LeakyBucket"
+	case *GCRA:
+		return "GCRA"
 	case *Concurrency:
 		return "Concurrency"
 	}

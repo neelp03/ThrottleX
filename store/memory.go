@@ -22,6 +22,7 @@ type MemoryStore struct {
 	slidingWindows expiringMap[[]time.Time]
 	tokenBuckets   expiringMap[tokenBucketState]
 	leakyBuckets   expiringMap[leakyBucketState]
+	gcra           expiringMap[time.Time]
 }
 
 type tokenBucketState struct {
@@ -41,6 +42,7 @@ func NewMemoryStore() *MemoryStore {
 		slidingWindows: newExpiringMap[[]time.Time](),
 		tokenBuckets:   newExpiringMap[tokenBucketState](),
 		leakyBuckets:   newExpiringMap[leakyBucketState](),
+		gcra:           newExpiringMap[time.Time](),
 	}
 }
 
@@ -159,6 +161,28 @@ func (s *MemoryStore) LeakyBucket(ctx context.Context, key string, now time.Time
 	}
 	s.leakyBuckets.set(key, state, now.Add(bucketTTL(capacity, rate)))
 	return leakyBucketResult(allowed, state.level, n, capacity, rate), nil
+}
+
+// GCRA moves the theoretical arrival time of the key forward by n intervals,
+// if the result is not more than burst intervals after now.
+func (s *MemoryStore) GCRA(ctx context.Context, key string, now time.Time, n int64, interval time.Duration, burst int64) (Result, error) {
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tat, _, _ := s.gcra.get(key, now)
+	if tat.Before(now) {
+		tat = now
+	}
+	newTAT := tat.Add(time.Duration(n) * interval)
+	if newTAT.Sub(now) > time.Duration(burst)*interval {
+		return gcraResult(false, tat, now, n, interval, burst), nil
+	}
+	// After the theoretical arrival time, a missing key is the same as a new key
+	s.gcra.set(key, newTAT, newTAT)
+	return gcraResult(true, newTAT, now, n, interval, burst), nil
 }
 
 // expiringMap is a map whose entries expire. It is not safe for concurrent use.

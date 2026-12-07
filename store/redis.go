@@ -112,6 +112,23 @@ redis.call('PEXPIRE', KEYS[1], ARGV[5])
 return {allowed, level_str}
 `)
 
+var gcraScript = redis.NewScript(`
+local now = tonumber(ARGV[1])
+local increment = tonumber(ARGV[2]) * tonumber(ARGV[3])
+local tolerance = tonumber(ARGV[3]) * tonumber(ARGV[4])
+local tat = tonumber(redis.call('GET', KEYS[1]) or ARGV[1])
+if tat < now then
+	tat = now
+end
+local new_tat = tat + increment
+if new_tat - now > tolerance then
+	return {0, string.format('%.17g', tat)}
+end
+local tat_str = string.format('%.17g', new_tat)
+redis.call('SET', KEYS[1], tat_str, 'PX', math.max(1, math.ceil((new_tat - now) / 1000)))
+return {1, tat_str}
+`)
+
 // RedisStore is a Store that keeps its data in Redis. Many processes can use
 // the same Redis server. Together, they cannot go above a limit.
 //
@@ -195,6 +212,22 @@ func (r *RedisStore) LeakyBucket(ctx context.Context, key string, now time.Time,
 		return Result{}, err
 	}
 	return leakyBucketResult(replyBool(reply[0]), level, n, capacity, rate), nil
+}
+
+// GCRA moves the theoretical arrival time of the key forward by n intervals,
+// if the result is not more than burst intervals after now.
+func (r *RedisStore) GCRA(ctx context.Context, key string, now time.Time, n int64, interval time.Duration, burst int64) (Result, error) {
+	// Round the interval to microseconds, the unit of times in the scripts
+	interval = max(time.Microsecond, interval.Round(time.Microsecond))
+	reply, err := r.run(ctx, gcraScript, key, 2, now.UnixMicro(), n, interval.Microseconds(), burst)
+	if err != nil {
+		return Result{}, err
+	}
+	tat, err := replyTime(reply[1])
+	if err != nil {
+		return Result{}, err
+	}
+	return gcraResult(replyBool(reply[0]), tat, now.Truncate(time.Microsecond), n, interval, burst), nil
 }
 
 // run runs a script on one key and checks that the reply has size elements.

@@ -7,6 +7,9 @@
 //   - [MemoryStore] keeps the data in the memory of one process.
 //   - [RedisStore] keeps the data in Redis. Many processes can share it.
 //
+// [DenyCache] can go in front of a store. It keeps rejections in local memory
+// to decrease the load on the other store.
+//
 // Each operation of a backend is atomic. When many goroutines or many
 // processes use the same key at the same time, the limits stay correct.
 //

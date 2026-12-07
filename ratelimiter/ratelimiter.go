@@ -49,60 +49,6 @@ var (
 // maxKeyLength is the maximum length of a key, in bytes.
 const maxKeyLength = 256
 
-// defaultPrefix is the first part of each key in the store.
-const defaultPrefix = "throttlex"
-
-// minWait is the time that Wait waits before it tries again when the limiter
-// does not give a RetryAfter time.
-const minWait = 10 * time.Millisecond
-
-// Option changes a setting of a limiter.
-type Option func(*options)
-
-type options struct {
-	prefix string
-	now    func() time.Time
-}
-
-// WithPrefix sets the first part of each key in the store. The default is "throttlex".
-//
-// Two limiters of the same type share data for the same key if they use the
-// same store and the same prefix. Give each limiter its own prefix to keep
-// their data separate.
-func WithPrefix(prefix string) Option {
-	return func(o *options) { o.prefix = prefix }
-}
-
-// base contains the parts that all limiters share.
-type base struct {
-	store  store.Store
-	prefix string // The full prefix of the keys in the store, for example "throttlex:tb:"
-	now    func() time.Time
-}
-
-// newBase makes a base for a limiter. The kind identifies the limiter type in store keys.
-func newBase(s store.Store, kind string, opts []Option) (base, error) {
-	if s == nil {
-		return base{}, errors.New("ratelimiter: store cannot be nil")
-	}
-	o := options{prefix: defaultPrefix, now: time.Now}
-	for _, opt := range opts {
-		opt(&o)
-	}
-	if err := validateKey(o.prefix); err != nil {
-		return base{}, fmt.Errorf("prefix: %w", err)
-	}
-	return base{store: s, prefix: o.prefix + ":" + kind + ":", now: o.now}, nil
-}
-
-// storeKey checks the key and returns the key of its data in the store.
-func (b base) storeKey(key string) (string, error) {
-	if err := validateKey(key); err != nil {
-		return "", err
-	}
-	return b.prefix + key, nil
-}
-
 // validateKey checks if the provided key is valid.
 // Any key is accepted except an empty one, one longer than maxKeyLength bytes,
 // or one containing control characters.
@@ -129,39 +75,14 @@ func checkN(n int, limit int64) error {
 	return nil
 }
 
-// Wait waits until the limiter permits one request for the key. It is the same as WaitN with n = 1.
-func Wait(ctx context.Context, limiter Limiter, key string) error {
-	return WaitN(ctx, limiter, key, 1)
-}
-
-// WaitN waits until the limiter permits a request that uses n units for the
-// key, and records the request. It returns ctx.Err() if the context ends first.
-// If the context has a deadline that is too near, WaitN returns
-// ErrWaitExceedsDeadline immediately.
-func WaitN(ctx context.Context, limiter Limiter, key string, n int) error {
-	for {
-		r, err := limiter.AllowN(ctx, key, n)
-		if err != nil {
-			return err
-		}
-		if r.Allowed {
-			return nil
-		}
-
-		delay := r.RetryAfter
-		if delay <= 0 {
-			delay = minWait
-		} else if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < delay {
-			return ErrWaitExceedsDeadline
-		}
-
-		timer := time.NewTimer(delay)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-timer.C:
-		}
+// result converts a store result to a Result.
+func result(r store.Result, limit int64) Result {
+	return Result{
+		Allowed:    r.Allowed,
+		Limit:      limit,
+		Remaining:  r.Remaining,
+		RetryAfter: r.RetryAfter,
+		ResetAfter: r.ResetAfter,
 	}
 }
 
@@ -174,6 +95,7 @@ const (
 	SlidingWindowPolicy Policy = "SlidingWindow"
 	TokenBucketPolicy   Policy = "TokenBucket"
 	LeakyBucketPolicy   Policy = "LeakyBucket"
+	GCRAPolicy          Policy = "GCRA"
 	ConcurrencyPolicy   Policy = "Concurrency"
 )
 
@@ -182,8 +104,8 @@ type Config struct {
 	Policy   Policy        // The type of limiter. All policies use it.
 	Limit    int           // The maximum number of requests in a window, or in progress. FixedWindow, SlidingWindow and Concurrency use it.
 	Window   time.Duration // The length of a window. FixedWindow and SlidingWindow use it.
-	Capacity int           // The size of the bucket. TokenBucket and LeakyBucket use it.
-	Rate     float64       // The number of units added (TokenBucket) or removed (LeakyBucket) each second.
+	Capacity int           // The size of the bucket, or the burst. TokenBucket, LeakyBucket and GCRA use it.
+	Rate     float64       // The number of units added (TokenBucket, GCRA) or removed (LeakyBucket) each second.
 }
 
 // New makes a limiter of the type that config.Policy identifies.
@@ -199,6 +121,8 @@ func New(s store.Store, config Config, opts ...Option) (Limiter, error) {
 		return asLimiter(NewTokenBucket(s, config.Capacity, config.Rate, opts...))
 	case LeakyBucketPolicy:
 		return asLimiter(NewLeakyBucket(s, config.Capacity, config.Rate, opts...))
+	case GCRAPolicy:
+		return asLimiter(NewGCRA(s, config.Capacity, config.Rate, opts...))
 	case ConcurrencyPolicy:
 		return asLimiter(NewConcurrency(s, config.Limit, opts...))
 	default:

@@ -21,6 +21,10 @@ func testStores(t *testing.T, fn func(t *testing.T, newStore storeFactory)) {
 	t.Run("Redis", func(t *testing.T) {
 		fn(t, func() Store { return NewRedisStore(newTestRedisClient(t)) })
 	})
+	t.Run("DenyCache", func(t *testing.T) {
+		// Each handle has its own cache, like each process has its own memory
+		fn(t, func() Store { return NewDenyCache(NewRedisStore(newTestRedisClient(t))) })
+	})
 }
 
 // uniqueKey returns a key unique to the running test, so tests sharing a
@@ -229,6 +233,33 @@ func TestStore_LeakyBucket(t *testing.T) {
 	})
 }
 
+func TestStore_GCRA(t *testing.T) {
+	testStores(t, func(t *testing.T, newStore storeFactory) {
+		s := newStore()
+		ctx := context.Background()
+		key := uniqueKey(t)
+		t0 := time.Now().Truncate(time.Microsecond)
+
+		check := func(at time.Duration, n int64, want Result) {
+			t.Helper()
+			got, err := s.GCRA(ctx, key, t0.Add(at), n, 100*time.Millisecond, 4)
+			if err != nil {
+				t.Fatalf("GCRA failed: %v", err)
+			}
+			expectResult(t, "at +"+at.String(), got, want)
+		}
+
+		// Burst 4, one unit every 100ms: the same results as the token bucket test
+		check(0, 1, Result{Allowed: true, Remaining: 3, ResetAfter: 100 * time.Millisecond})
+		check(0, 3, Result{Allowed: true, Remaining: 0, ResetAfter: 400 * time.Millisecond})
+		check(0, 1, Result{Remaining: 0, RetryAfter: 100 * time.Millisecond, ResetAfter: 400 * time.Millisecond})
+		check(0, 2, Result{Remaining: 0, RetryAfter: 200 * time.Millisecond, ResetAfter: 400 * time.Millisecond})
+		check(50*time.Millisecond, 1, Result{Remaining: 0, RetryAfter: 50 * time.Millisecond, ResetAfter: 350 * time.Millisecond})
+		check(200*time.Millisecond, 2, Result{Allowed: true, Remaining: 0, ResetAfter: 400 * time.Millisecond})
+		check(time.Hour, 4, Result{Allowed: true, Remaining: 0, ResetAfter: 400 * time.Millisecond})
+	})
+}
+
 func TestStore_ContextCanceled(t *testing.T) {
 	testStores(t, func(t *testing.T, newStore storeFactory) {
 		s := newStore()
@@ -248,6 +279,9 @@ func TestStore_ContextCanceled(t *testing.T) {
 		}
 		if _, err := s.LeakyBucket(ctx, key, now, 1, 1, 1); err == nil {
 			t.Error("LeakyBucket: expected an error from a canceled context")
+		}
+		if _, err := s.GCRA(ctx, key, now, 1, time.Second, 1); err == nil {
+			t.Error("GCRA: expected an error from a canceled context")
 		}
 	})
 }
@@ -274,6 +308,10 @@ func TestStore_Atomicity(t *testing.T) {
 		},
 		"LeakyBucket": func(s Store, key string, now time.Time) (bool, error) {
 			r, err := s.LeakyBucket(context.Background(), key, now, 1, capacity, 0.001)
+			return r.Allowed, err
+		},
+		"GCRA": func(s Store, key string, now time.Time) (bool, error) {
+			r, err := s.GCRA(context.Background(), key, now, 1, time.Hour, capacity)
 			return r.Allowed, err
 		},
 	}

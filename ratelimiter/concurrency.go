@@ -27,7 +27,7 @@ func NewConcurrency(s store.Store, limit int, opts ...Option) (*Concurrency, err
 	if limit <= 0 {
 		return nil, errors.New("ratelimiter: limit must be greater than zero")
 	}
-	b, err := newBase(s, "cc", opts)
+	b, err := newBase(s, ConcurrencyPolicy, "cc", opts)
 	if err != nil {
 		return nil, err
 	}
@@ -43,19 +43,10 @@ func (l *Concurrency) Allow(ctx context.Context, key string) (Result, error) {
 // AllowN gets n slots for the key, if n slots are free.
 // After each call that returns Allowed, you must call ReleaseN with the same n.
 func (l *Concurrency) AllowN(ctx context.Context, key string, n int) (Result, error) {
-	storeKey, err := l.storeKey(key)
-	if err != nil {
-		return Result{}, err
-	}
-	if err := checkN(n, l.limit); err != nil {
-		return Result{}, err
-	}
-
-	allowed, inUse, err := l.store.Counter(ctx, storeKey, int64(n), l.limit, concurrencyTTL)
-	if err != nil {
-		return Result{}, err
-	}
-	return Result{Allowed: allowed, Limit: l.limit, Remaining: l.limit - inUse}, nil
+	return l.allow(ctx, key, n, l.limit, func(storeKey string, _ time.Time) (Result, error) {
+		allowed, inUse, err := l.store.Counter(ctx, storeKey, int64(n), l.limit, concurrencyTTL)
+		return Result{Allowed: allowed, Limit: l.limit, Remaining: l.limit - inUse}, err
+	})
 }
 
 // Release makes one slot of the key free. Call it when a request is complete.

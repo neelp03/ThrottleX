@@ -46,6 +46,11 @@ type Store interface {
 	// Then, if the bucket has space for n more units below capacity, it adds
 	// them. A new bucket is empty.
 	LeakyBucket(ctx context.Context, key string, now time.Time, n int64, capacity, rate float64) (Result, error)
+
+	// GCRA uses the generic cell rate algorithm. Each unit moves the theoretical
+	// arrival time of the key forward by interval. A request is allowed if the
+	// new theoretical arrival time is not more than burst intervals after now.
+	GCRA(ctx context.Context, key string, now time.Time, n int64, interval time.Duration, burst int64) (Result, error)
 }
 
 // bucketTTL returns the time to keep the data of a bucket. This is the time
@@ -79,6 +84,22 @@ func leakyBucketResult(allowed bool, level float64, n int64, capacity, rate floa
 	}
 	if !allowed {
 		r.RetryAfter = seconds((level + float64(n) - capacity) / rate)
+	}
+	return r
+}
+
+// gcraResult makes the Result of a GCRA operation. The tat is the theoretical
+// arrival time of the key after the operation.
+func gcraResult(allowed bool, tat, now time.Time, n int64, interval time.Duration, burst int64) Result {
+	used := max(0, tat.Sub(now))
+	tolerance := time.Duration(burst) * interval
+	r := Result{
+		Allowed:    allowed,
+		Remaining:  max(0, int64((tolerance-used)/interval)),
+		ResetAfter: used,
+	}
+	if !allowed {
+		r.RetryAfter = max(0, used+time.Duration(n)*interval-tolerance)
 	}
 	return r
 }

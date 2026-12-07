@@ -3,6 +3,7 @@ package ratelimiter
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/neelp03/throttlex/v2/store"
 )
@@ -29,7 +30,7 @@ func NewLeakyBucket(s store.Store, capacity int, rate float64, opts ...Option) (
 	if rate <= 0 {
 		return nil, errors.New("ratelimiter: rate must be greater than zero")
 	}
-	b, err := newBase(s, "lb", opts)
+	b, err := newBase(s, LeakyBucketPolicy, "lb", opts)
 	if err != nil {
 		return nil, err
 	}
@@ -44,17 +45,8 @@ func (l *LeakyBucket) Allow(ctx context.Context, key string) (Result, error) {
 // AllowN records a request that uses n units for the key, if the bucket has
 // space for n units. A rejected request does not use space.
 func (l *LeakyBucket) AllowN(ctx context.Context, key string, n int) (Result, error) {
-	storeKey, err := l.storeKey(key)
-	if err != nil {
-		return Result{}, err
-	}
-	if err := checkN(n, l.capacity); err != nil {
-		return Result{}, err
-	}
-
-	r, err := l.store.LeakyBucket(ctx, storeKey, l.now(), int64(n), float64(l.capacity), l.rate)
-	if err != nil {
-		return Result{}, err
-	}
-	return result(r, l.capacity), nil
+	return l.allow(ctx, key, n, l.capacity, func(storeKey string, now time.Time) (Result, error) {
+		r, err := l.store.LeakyBucket(ctx, storeKey, now, int64(n), float64(l.capacity), l.rate)
+		return result(r, l.capacity), err
+	})
 }
